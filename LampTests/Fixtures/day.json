@@ -1,0 +1,27 @@
+{
+  "date": "2026-12-17",
+  "quote": null,
+  "practices": [
+    {"id": 1, "name": "Meditate", "done": true, "streak": 12},
+    {"id": 2, "name": "Read", "done": false, "streak": 0}
+  ],
+  "practiceDone": 1,
+  "practiceTotal": 2,
+  "tasks": [
+    {"id": 10, "title": "Write essay", "done": false, "goalId": 3, "goal": "Thesis",
+     "dueDate": "2026-12-19", "repeat": null, "remindAt": null, "starred": true,
+     "horizon": "week", "notes": "draft first", "waitingOn": null, "areaId": 1, "area": "Egyetem",
+     "items": [{"id": 100, "text": "outline", "done": true}, {"id": 101, "text": "intro", "done": false}],
+     "somethingNew": 42},
+    {"id": 11, "title": "Buy milk", "done": false, "goalId": null, "goal": null,
+     "dueDate": null, "repeat": "weekly", "remindAt": null, "starred": false,
+     "horizon": null, "notes": null, "waitingOn": null, "areaId": null, "area": null, "items": []},
+    {"id": 12, "title": "Unsorted idea", "done": false, "goalId": null, "goal": null,
+     "dueDate": null, "repeat": null, "remindAt": null, "starred": false,
+     "horizon": "inbox", "notes": null, "waitingOn": null, "areaId": null, "area": null, "items": []}
+  ],
+  "areas": [{"id": 1, "name": "Egyetem"}],
+  "goals": [{"id": 3, "title": "Thesis"}],
+  "focus": {"anything": ["goes", {"here": 1}]},
+  "focusTask": {"id": 10, "title": "Write essay", "next": "intro", "links": ["https://example.com"]}
+}
