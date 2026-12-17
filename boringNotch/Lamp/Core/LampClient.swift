@@ -4,7 +4,7 @@ public enum LampError: Error {
     case unauthorized
     case server(status: Int, message: String?)
     case offline(underlying: Error)
-    case decoding
+    case decoding(underlying: Error)
 }
 
 public enum LampOp: Encodable, Equatable {
@@ -77,6 +77,6 @@ public struct LampClient {
             let msg = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
             throw LampError.server(status: status, message: msg)
         }
-        do { return try JSONDecoder().decode(LampDay.self, from: data) } catch { throw LampError.decoding }
+        do { return try JSONDecoder().decode(LampDay.self, from: data) } catch { throw LampError.decoding(underlying: error) }
     }
 }

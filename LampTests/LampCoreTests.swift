@@ -2,13 +2,15 @@ import XCTest
 @testable import LampCore
 
 final class StubProtocol: URLProtocol {
-    nonisolated(unsafe) static var handler: ((URLRequest) -> (Int, Data))?
+    nonisolated(unsafe) static var handler: ((URLRequest) throws -> (Int, Data))?
     nonisolated(unsafe) static var lastRequest: URLRequest?
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         StubProtocol.lastRequest = request
-        let (status, data) = StubProtocol.handler!(request)
+        guard let (status, data) = try? StubProtocol.handler!(request) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet)); return
+        }
         let r = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
         client?.urlProtocol(self, didReceive: r, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: data)
@@ -81,6 +83,13 @@ final class LampCoreTests: XCTestCase {
         } catch { XCTFail("\(error)") }
     }
 
+    func testOfflineAndDecoding() async {
+        StubProtocol.handler = { _ in throw URLError(.notConnectedToInternet) }
+        do { _ = try await client().today(); XCTFail() } catch LampError.offline {} catch { XCTFail("\(error)") }
+        StubProtocol.handler = { _ in (200, Data("nope".utf8)) }
+        do { _ = try await client().today(); XCTFail() } catch LampError.decoding {} catch { XCTFail("\(error)") }
+    }
+
     // MARK: outbox
 
     func tmpFile() -> URL {
@@ -120,5 +129,61 @@ final class LampCoreTests: XCTestCase {
         XCTAssertEqual(extra, 0)
         let onDisk = await LampFocusOutbox(fileURL: url).pending
         XCTAssertTrue(onDisk.isEmpty)
+    }
+
+    final class Counter: @unchecked Sendable { var n = 0; var starts: [Date] = [] }
+
+    func testOutboxConcurrentFlushSendsEachOnce() async throws {
+        let box = LampFocusOutbox(fileURL: tmpFile())
+        let t = Date(timeIntervalSince1970: 1_000_000)
+        for i in 0..<3 { try await box.add(start: t.addingTimeInterval(Double(i) * 2000), end: t.addingTimeInterval(Double(i) * 2000 + 1500)) }
+        let c = Counter()
+        let send: @Sendable (LampOp) async throws -> Void = { op in
+            try await Task.sleep(nanoseconds: 50_000_000)
+            if case .bankFocusBlock(let s, _) = op { c.starts.append(s) }
+        }
+        async let a: Void = box.flush(using: send)
+        async let b: Void = box.flush(using: send)
+        _ = await (a, b)
+        XCTAssertEqual(c.starts.count, 3)
+        XCTAssertEqual(Set(c.starts).count, 3)
+        let left = await box.pending.count
+        XCTAssertEqual(left, 0)
+    }
+
+    func testOutboxPermanentRejectionDoesNotStall() async throws {
+        let url = tmpFile()
+        let box = LampFocusOutbox(fileURL: url)
+        let t = Date(timeIntervalSince1970: 1_000_000)
+        for i in 0..<3 { try await box.add(start: t.addingTimeInterval(Double(i) * 2000), end: t.addingTimeInterval(Double(i) * 2000 + 1500)) }
+        let c = Counter()
+        await box.flush { _ in
+            c.n += 1
+            if c.n == 1 { throw LampError.server(status: 400, message: "bad") }
+        }
+        XCTAssertEqual(c.n, 3)
+        let left = await box.pending.count
+        XCTAssertEqual(left, 0)
+        let rejected = url.deletingLastPathComponent().appendingPathComponent("focus-rejected.json")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: rejected.path))
+        // transient failure keeps the block
+        try await box.add(start: t, end: t.addingTimeInterval(60))
+        await box.flush { _ in throw LampError.server(status: 503, message: nil) }
+        let kept = await box.pending.count
+        XCTAssertEqual(kept, 1)
+    }
+
+    func testOutboxCorruptFileMovedAside() async throws {
+        let url = tmpFile()
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("garbage".utf8).write(to: url)
+        let box = LampFocusOutbox(fileURL: url)
+        let t = Date(timeIntervalSince1970: 1_000_000)
+        try await box.add(start: t, end: t.addingTimeInterval(60))
+        let names = try FileManager.default.contentsOfDirectory(atPath: url.deletingLastPathComponent().path)
+        let aside = names.first { $0.hasPrefix("focus-outbox.corrupt-") }
+        XCTAssertNotNil(aside)
+        let data = try Data(contentsOf: url.deletingLastPathComponent().appendingPathComponent(aside!))
+        XCTAssertEqual(String(data: data, encoding: .utf8), "garbage")
     }
 }

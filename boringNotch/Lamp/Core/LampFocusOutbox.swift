@@ -16,8 +16,16 @@ public actor LampFocusOutbox {
 
     public init(fileURL: URL = LampFocusOutbox.defaultURL) {
         self.fileURL = fileURL
-        self.blocks = (try? Data(contentsOf: fileURL))
-            .flatMap { try? JSONDecoder().decode([Block].self, from: $0) } ?? []
+        guard let data = try? Data(contentsOf: fileURL) else { self.blocks = []; return }
+        if let decoded = try? JSONDecoder().decode([Block].self, from: data) {
+            self.blocks = decoded
+        } else {
+            // Keep the unreadable file for the owner instead of overwriting it on the next add.
+            let aside = fileURL.deletingLastPathComponent()
+                .appendingPathComponent("focus-outbox.corrupt-\(Int(Date().timeIntervalSince1970)).json")
+            try? FileManager.default.moveItem(at: fileURL, to: aside)
+            self.blocks = []
+        }
     }
 
     public var pending: [Block] { blocks }
@@ -28,13 +36,36 @@ public actor LampFocusOutbox {
         try save()
     }
 
-    /// Sends in order; a block is dropped only after its send succeeds; stops at first failure.
-    public func flush(using send: (LampOp) async throws -> Void) async {
+    private var inFlight: Task<Void, Never>?
+
+    /// Sends in order; a block is dropped only after its send succeeds or is rejected for good
+    /// (then it is kept in focus-rejected.json). Other failures stop the flush. A second caller
+    /// while one is running waits for it instead of sending the same block again.
+    public func flush(using send: @escaping @Sendable (LampOp) async throws -> Void) async {
+        if let t = inFlight { await t.value; return }
+        let t = Task { await self.drain(send) }
+        inFlight = t
+        await t.value
+        inFlight = nil
+    }
+
+    private func drain(_ send: @Sendable (LampOp) async throws -> Void) async {
         while let b = blocks.first {
-            do { try await send(.bankFocusBlock(start: b.start, end: b.end)) } catch { return }
+            do {
+                try await send(.bankFocusBlock(start: b.start, end: b.end))
+            } catch LampError.server(let status, _) where (400..<500).contains(status) && status != 408 && status != 429 {
+                guard (try? reject(b)) != nil else { return }  // can't keep it safely: keep it queued
+            } catch { return }
             blocks.removeFirst()
             try? save()
         }
+    }
+
+    private func reject(_ b: Block) throws {
+        let url = fileURL.deletingLastPathComponent().appendingPathComponent("focus-rejected.json")
+        var all = (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode([Block].self, from: $0) } ?? []
+        all.append(b)
+        try JSONEncoder().encode(all).write(to: url, options: .atomic)
     }
 
     private func save() throws {
