@@ -6,6 +6,16 @@ enum LampFailure {
     case client(LampError)
 }
 
+/// The per-second value lives apart so only the views showing it redraw each second.
+@MainActor
+final class LampClock: ObservableObject {
+    @Published fileprivate(set) var remaining: TimeInterval?
+    var text: String {
+        let s = Int((remaining ?? 0).rounded(.up))
+        return String(format: "%02d:%02d", s / 60, s % 60)
+    }
+}
+
 @MainActor
 final class LampStore: ObservableObject {
     static let shared = LampStore()
@@ -14,19 +24,19 @@ final class LampStore: ObservableObject {
     @Published var day: LampDay?
     @Published var error: LampFailure?
     @Published var busy = false
-    @Published private(set) var remaining: TimeInterval?
+    @Published private(set) var isFocusing = false
+    let clock = LampClock()
     /// Finished focus blocks not yet accepted by The Lamp, shown so a stuck one is never silent.
     @Published private(set) var unsynced = 0
 
     private let outbox = LampFocusOutbox()
+    private lazy var bank = LampFocusBank(
+        read: { Defaults[.lampFocusStartedAt] },
+        write: { Defaults[.lampFocusStartedAt] = $0 },
+        add: { [outbox] s, e in try await outbox.add(start: s, end: e) })
+    private var gate = LampRequestGate()
     private var refreshTimer: Timer?
     private var focusTimer: Timer?
-
-    var isFocusing: Bool { remaining != nil }
-    var remainingText: String {
-        let s = Int((remaining ?? 0).rounded(.up))
-        return String(format: "%02d:%02d", s / 60, s % 60)
-    }
 
     private init() {
         tickFocus()
@@ -44,27 +54,32 @@ final class LampStore: ObservableObject {
 
     func refresh() async {
         guard let client = makeClient() else { error = .notConfigured; return }
+        guard let n = gate.begin(nil) else { return }
         busy = true
         defer { busy = false }
         do {
-            day = try await client.today()
+            let fresh = try await client.today()
+            if gate.isLatest(n) { day = fresh }
             error = nil
             await flushOutbox()
         } catch let e as LampError { error = .client(e) } catch {}
     }
 
-    private func send(_ op: LampOp) async {
+    private func send(_ op: LampOp, key: String? = nil) async {
         guard let client = makeClient() else { error = .notConfigured; return }
+        guard let n = gate.begin(key) else { return }  // same item still in flight: ignore the click
+        defer { gate.end(key) }
         busy = true
         defer { busy = false }
         do {
-            day = try await client.send(op)
+            let fresh = try await client.send(op)
+            if gate.isLatest(n) { day = fresh }
             error = nil
         } catch let e as LampError { error = .client(e) } catch {}
     }
 
-    func toggleTask(_ id: Int) async { await send(.toggleTask(id: id)) }
-    func togglePractice(_ id: Int) async { await send(.togglePractice(id: id)) }
+    func toggleTask(_ id: Int) async { await send(.toggleTask(id: id), key: "t\(id)") }
+    func togglePractice(_ id: Int) async { await send(.togglePractice(id: id), key: "p\(id)") }
 
     /// Returns true on success so the caller can clear its field.
     func addTask(_ title: String) async -> Bool {
@@ -90,8 +105,7 @@ final class LampStore: ObservableObject {
     private var length: TimeInterval { TimeInterval(Defaults[.lampFocusMinutes]) * 60 }
 
     func startFocus() {
-        Defaults[.lampFocusStartedAt] = Date()
-        tickFocus()
+        Task { if await bank.begin(length: length) { tickFocus() } }
     }
 
     func stopFocus() {
@@ -101,26 +115,25 @@ final class LampStore: ObservableObject {
 
     private func tickFocus() {
         guard let start = Defaults[.lampFocusStartedAt] else {
-            remaining = nil
+            clock.remaining = nil
+            isFocusing = false
             focusTimer?.invalidate()
             focusTimer = nil
             return
         }
         let end = start.addingTimeInterval(length)
         if Date() >= end {
-            remaining = nil
+            clock.remaining = nil
+            isFocusing = false
             focusTimer?.invalidate()
             focusTimer = nil
-            // Persist to the outbox before forgetting the start, so a failed disk write leaves the
-            // block to be banked again at the next launch instead of losing it.
-            Task {
-                do { try await outbox.add(start: start, end: end) } catch { return }
-                Defaults[.lampFocusStartedAt] = nil
-                await flushOutbox()
-            }
+            // The bank adds to the outbox before forgetting the start, so a failed disk write
+            // leaves the block to be banked again at the next launch instead of losing it.
+            Task { if await bank.bankEnded(length: length) { await flushOutbox() } }
             return
         }
-        remaining = end.timeIntervalSinceNow
+        clock.remaining = end.timeIntervalSinceNow
+        isFocusing = true
         if focusTimer == nil {
             focusTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
                 Task { @MainActor in LampStore.shared.tickFocus() }

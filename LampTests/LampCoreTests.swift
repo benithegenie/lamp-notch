@@ -220,4 +220,63 @@ final class LampCoreTests: XCTestCase {
         let data = try Data(contentsOf: url.deletingLastPathComponent().appendingPathComponent(aside!))
         XCTAssertEqual(String(data: data, encoding: .utf8), "garbage")
     }
+
+    func testOutboxDecodingErrorCountsAsBanked() async throws {
+        let box = LampFocusOutbox(fileURL: tmpFile())
+        let t = Date(timeIntervalSince1970: 1_000_000)
+        try await box.add(start: t, end: t.addingTimeInterval(1500))
+        await box.flush { _ in throw LampError.decoding(underlying: Boom()) }
+        let left = await box.pending
+        XCTAssertTrue(left.isEmpty)
+        let c = Counter()
+        await box.flush { _ in c.n += 1 }
+        XCTAssertEqual(c.n, 0)
+    }
+
+    final class Cell: @unchecked Sendable { var start: Date? }
+
+    @MainActor func testBankStartDuringAddSurvivesAndOldBlockQueued() async throws {
+        let cell = Cell()
+        let t0 = Date(timeIntervalSince1970: 1_000_000)
+        cell.start = t0
+        let added = Counter()
+        var gate: CheckedContinuation<Void, Never>?
+        let bank = LampFocusBank(read: { cell.start }, write: { cell.start = $0 }, add: { s, _ in
+            added.starts.append(s)
+            await withCheckedContinuation { gate = $0 }
+        })
+        let later = t0.addingTimeInterval(2000)
+        let banking = Task { await bank.bankEnded(length: 1500, now: later) }
+        while gate == nil { await Task.yield() }
+        let begun = Task { await bank.begin(length: 1500, now: later) }
+        await Task.yield()
+        gate?.resume()
+        _ = await banking.value
+        let ok = await begun.value
+        XCTAssertTrue(ok)
+        XCTAssertEqual(cell.start, later)
+        XCTAssertEqual(added.starts, [t0])
+    }
+
+    @MainActor func testBeginRefusesWhenAddFails() async {
+        let cell = Cell()
+        let t0 = Date(timeIntervalSince1970: 1_000_000)
+        cell.start = t0
+        let bank = LampFocusBank(read: { cell.start }, write: { cell.start = $0 }, add: { _, _ in throw Boom() })
+        let ok = await bank.begin(length: 1500, now: t0.addingTimeInterval(2000))
+        XCTAssertFalse(ok)
+        XCTAssertEqual(cell.start, t0)
+    }
+
+    func testGateIgnoresInFlightKeyAndTracksNewest() {
+        var g = LampRequestGate()
+        let a = g.begin("t1")
+        XCTAssertNotNil(a)
+        XCTAssertNil(g.begin("t1"))
+        let b = g.begin("t2")
+        XCTAssertFalse(g.isLatest(a!))
+        XCTAssertTrue(g.isLatest(b!))
+        g.end("t1")
+        XCTAssertNotNil(g.begin("t1"))
+    }
 }

@@ -33,7 +33,7 @@ public actor LampFocusOutbox {
     /// Persists before returning, so a block survives a failed or never-attempted send.
     public func add(start: Date, end: Date) throws {
         blocks.append(Block(start: start, end: end))
-        try save()
+        do { try save() } catch { blocks.removeLast(); throw error }  // a failed add must not linger in memory
     }
 
     private var inFlight: Task<Void, Never>?
@@ -58,7 +58,7 @@ public actor LampFocusOutbox {
             } catch LampError.server(let status, _) where status == 400 {
                 continue  // may be this block's own (transient) failure: keep it, try the rest
             } catch LampError.decoding {
-                continue  // the server answered 2xx; the block is banked, a resend is harmless
+                // the server answered 2xx: the block is banked, so fall through to the removal
             } catch { return }  // offline, refused token, 404/5xx: the next block would fail too
             blocks.removeAll { $0 == b }  // by value: add() may have appended during the await
             try? save()

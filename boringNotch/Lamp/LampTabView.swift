@@ -101,7 +101,7 @@ struct LampTabView: View {
     private var focusControl: some View {
         HStack {
             if store.isFocusing {
-                Text(store.remainingText).font(.callout.monospacedDigit())
+                LampRemainingText(clock: store.clock)
                 Spacer()
                 Button("Stop") { store.stopFocus() }
             } else {
@@ -114,4 +114,9 @@ struct LampTabView: View {
             }
         }
     }
+}
+
+private struct LampRemainingText: View {
+    @ObservedObject var clock: LampClock
+    var body: some View { Text(clock.text).font(.callout.monospacedDigit()) }
 }

@@ -77,6 +77,8 @@ struct ContentView: View {
             && !vm.hideOnClosed
         {
             chinWidth += (2 * max(0, vm.effectiveClosedNotchHeight - 12) + 20)
+        } else if lamp.isFocusing && vm.notchState == .closed && !vm.hideOnClosed && !coordinator.expandingView.show {
+            chinWidth += (2 * max(0, vm.effectiveClosedNotchHeight - 12) + 20)
         }
 
         return chinWidth
