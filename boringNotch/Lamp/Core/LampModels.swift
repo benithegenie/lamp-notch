@@ -58,7 +58,4 @@ public struct LampDay: Decodable, Equatable {
     public let tasks: [LampTask]
     public let focusTask: LampFocusTask?
     public let createdId: Int?
-
-    /// The server already returns only the pad; this just drops inbox leftovers. No re-sort.
-    public var padTasks: [LampTask] { tasks.filter { $0.horizon != "inbox" } }
 }

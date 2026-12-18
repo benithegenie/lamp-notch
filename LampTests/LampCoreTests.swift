@@ -35,7 +35,8 @@ final class LampCoreTests: XCTestCase {
         XCTAssertNil(day.quote)
         XCTAssertEqual(day.practices[0].streak, 12)
         XCTAssertEqual(day.tasks.count, 3)
-        XCTAssertEqual(day.padTasks.map(\.id), [10, 11])
+        XCTAssertEqual(day.tasks.map(\.id), [10, 11, 12])  // shown as sent: inbox (12) is a pad group too
+        XCTAssertEqual(day.tasks[2].horizon, "inbox")
         XCTAssertEqual(day.tasks[0].items.count, 2)
         XCTAssertEqual(day.tasks[1].repeatRule, "weekly")
         XCTAssertEqual(day.focusTask?.next, "intro")
@@ -233,7 +234,16 @@ final class LampCoreTests: XCTestCase {
         XCTAssertEqual(c.n, 0)
     }
 
-    final class Cell: @unchecked Sendable { var start: Date? }
+    final class Cell: @unchecked Sendable {
+        var start: Date?
+        var end: Date?
+        var saved: (start: Date, end: Date?)? { start.map { ($0, end) } }
+        func set(_ s: (start: Date, end: Date)?) { start = s?.start; end = s?.end }
+    }
+
+    @MainActor func bank(_ cell: Cell, add: @escaping (Date, Date) async throws -> Void) -> LampFocusBank {
+        LampFocusBank(read: { cell.saved }, write: { cell.set($0) }, add: add)
+    }
 
     @MainActor func testBankStartDuringAddSurvivesAndOldBlockQueued() async throws {
         let cell = Cell()
@@ -241,7 +251,7 @@ final class LampCoreTests: XCTestCase {
         cell.start = t0
         let added = Counter()
         var gate: CheckedContinuation<Void, Never>?
-        let bank = LampFocusBank(read: { cell.start }, write: { cell.start = $0 }, add: { s, _ in
+        let bank = bank(cell, add: { s, _ in
             added.starts.append(s)
             await withCheckedContinuation { gate = $0 }
         })
@@ -262,7 +272,7 @@ final class LampCoreTests: XCTestCase {
         let cell = Cell()
         let t0 = Date(timeIntervalSince1970: 1_000_000)
         cell.start = t0
-        let bank = LampFocusBank(read: { cell.start }, write: { cell.start = $0 }, add: { _, _ in throw Boom() })
+        let bank = bank(cell, add: { _, _ in throw Boom() })
         let ok = await bank.begin(length: 1500, now: t0.addingTimeInterval(2000))
         XCTAssertEqual(ok, .bankFailed)
         XCTAssertEqual(cell.start, t0)
@@ -272,9 +282,90 @@ final class LampCoreTests: XCTestCase {
         let cell = Cell()
         let t0 = Date(timeIntervalSince1970: 1_000_000)
         cell.start = t0
-        let bank = LampFocusBank(read: { cell.start }, write: { cell.start = $0 }, add: { _, _ in })
+        let bank = bank(cell, add: { _, _ in })
         let ok = await bank.begin(length: 1500, now: t0.addingTimeInterval(10))
         XCTAssertEqual(ok, .running)
+    }
+
+    @MainActor func testStopEndedUnbankedBlockPutsItInTheOutbox() async throws {
+        let box = LampFocusOutbox(fileURL: tmpFile())
+        let cell = Cell()
+        let t0 = Date(timeIntervalSince1970: 1_000_000)
+        cell.start = t0; cell.end = t0.addingTimeInterval(1500)
+        let bank = bank(cell, add: { s, e in try await box.add(start: s, end: e) })
+        let ok = await bank.stop(length: 1500, now: t0.addingTimeInterval(1501))  // before the tick banked it
+        XCTAssertTrue(ok)
+        let pending = await box.pending
+        XCTAssertEqual(pending, [LampFocusOutbox.Block(start: t0, end: t0.addingTimeInterval(1500))])
+        XCTAssertNil(cell.start)
+    }
+
+    @MainActor func testStopRunningBlockDropsIt() async {
+        let cell = Cell()
+        let t0 = Date(timeIntervalSince1970: 1_000_000)
+        cell.start = t0; cell.end = t0.addingTimeInterval(1500)
+        let added = Counter()
+        let bank = bank(cell, add: { s, _ in added.starts.append(s) })
+        let ok = await bank.stop(length: 1500, now: t0.addingTimeInterval(10))
+        XCTAssertTrue(ok)
+        XCTAssertNil(cell.start)
+        XCTAssertTrue(added.starts.isEmpty)
+    }
+
+    @MainActor func testStopFailedBankKeepsStartAndFlagsFailure() async {
+        let cell = Cell()
+        let t0 = Date(timeIntervalSince1970: 1_000_000)
+        cell.start = t0; cell.end = t0.addingTimeInterval(1500)
+        let bank = bank(cell, add: { _, _ in throw Boom() })
+        let ok = await bank.stop(length: 1500, now: t0.addingTimeInterval(2000))
+        XCTAssertFalse(ok)
+        XCTAssertEqual(cell.start, t0)
+        XCTAssertTrue(bank.failed)
+    }
+
+    @MainActor func testTimerEndFailedBankIsVisibleThenClearsOnRetry() async {
+        let cell = Cell()
+        let t0 = Date(timeIntervalSince1970: 1_000_000)
+        cell.start = t0; cell.end = t0.addingTimeInterval(1500)
+        var fail = true
+        let bank = bank(cell, add: { _, _ in if fail { throw Boom() } })
+        let ok = await bank.bankEnded(length: 1500, now: t0.addingTimeInterval(1500))
+        XCTAssertFalse(ok)
+        XCTAssertTrue(bank.failed)  // the store shows its focus error from this
+        fail = false
+        let retried = await bank.bankEnded(length: 1500, now: t0.addingTimeInterval(1600))
+        XCTAssertTrue(retried)
+        XCTAssertFalse(bank.failed)
+    }
+
+    @MainActor func testFailedBankThenNewLengthBanksOldBlockWithItsOwnLength() async {
+        let cell = Cell()
+        let t0 = Date(timeIntervalSince1970: 1_000_000)
+        var fail = true
+        var added: [[Date]] = []
+        let bank = bank(cell, add: { s, e in if fail { throw Boom() }; added.append([s, e]) })
+        let first = await bank.begin(length: 1500, now: t0)
+        XCTAssertEqual(first, .started)
+        let refused = await bank.begin(length: 900, now: t0.addingTimeInterval(1600))
+        XCTAssertEqual(refused, .bankFailed)
+        fail = false
+        let later = t0.addingTimeInterval(1700)
+        let again = await bank.begin(length: 3000, now: later)  // longer: the old block must not "run" again
+        XCTAssertEqual(again, .started)
+        XCTAssertEqual(added, [[t0, t0.addingTimeInterval(1500)]])
+        XCTAssertEqual(cell.start, later)
+        XCTAssertEqual(cell.end, later.addingTimeInterval(3000))
+    }
+
+    @MainActor func testStartSavedWithoutEndFallsBackToLength() async {
+        let cell = Cell()
+        let t0 = Date(timeIntervalSince1970: 1_000_000)
+        cell.start = t0  // saved by an older build, before the end was kept
+        var added: [[Date]] = []
+        let bank = bank(cell, add: { s, e in added.append([s, e]) })
+        let ok = await bank.bankEnded(length: 1500, now: t0.addingTimeInterval(1500))
+        XCTAssertTrue(ok)
+        XCTAssertEqual(added, [[t0, t0.addingTimeInterval(1500)]])
     }
 
 
@@ -430,6 +521,27 @@ final class LampCoreTests: XCTestCase {
         guard case .client(.unauthorized)? = snaps.last?.error else { return XCTFail("\(snaps)") }
         XCTAssertEqual(snaps.last?.busy, false)
         XCTAssertEqual(snaps.last?.day?.date, "refresh")
+    }
+
+    @MainActor func testModelSameTitleAddWhileFirstInFlightWritesOnce() async {
+        let (running, signal) = AsyncStream<Void>.makeStream()
+        var release: CheckedContinuation<Void, Never>?
+        var writes = 0
+        let model = LampDayModel { op in
+            writes += 1
+            if writes == 1 { await withCheckedContinuation { release = $0; signal.yield() } }
+            return self.day("added")
+        }
+        let first = Task { await model.addTask("milk") }
+        var it = running.makeAsyncIterator()
+        await it.next()  // the first add is in flight
+        let second = Task { await model.addTask("milk") }
+        for _ in 0..<20 { await Task.yield() }
+        release?.resume()
+        let ok = await first.value, again = await second.value
+        XCTAssertTrue(ok)
+        XCTAssertFalse(again)
+        XCTAssertEqual(writes, 1)
     }
 
     @MainActor func testModelNotConfiguredFlowsThroughModel() async {

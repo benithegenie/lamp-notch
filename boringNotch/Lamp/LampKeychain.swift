@@ -19,10 +19,13 @@ enum LampKeychain {
 
     @discardableResult
     static func save(_ token: String) -> Bool {
-        delete()
-        guard !token.isEmpty else { return true }
+        guard !token.isEmpty else { delete(); return true }
+        let data = Data(token.utf8)
+        // Update in place, so a failed save leaves the old working token where it was.
+        let status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        guard status == errSecItemNotFound else { return status == errSecSuccess }
         var q = query
-        q[kSecValueData as String] = Data(token.utf8)
+        q[kSecValueData as String] = data
         return SecItemAdd(q as CFDictionary, nil) == errSecSuccess
     }
 

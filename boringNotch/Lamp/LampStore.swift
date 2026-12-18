@@ -25,13 +25,13 @@ final class LampStore: ObservableObject {
     let clock = LampClock()
     /// Finished focus blocks not yet accepted by The Lamp, shown so a stuck one is never silent.
     @Published private(set) var unsynced = 0
-    /// Set when Start could not bank the ended block; Start stays enabled so a retry re-banks.
+    /// Set when an ended block could not be banked; Start stays enabled so a retry re-banks.
     @Published private(set) var focusError: String?
 
     private let outbox = LampFocusOutbox()
     private lazy var bank = LampFocusBank(
-        read: { Defaults[.lampFocusStartedAt] },
-        write: { Defaults[.lampFocusStartedAt] = $0 },
+        read: { Defaults[.lampFocusStartedAt].map { ($0, Defaults[.lampFocusEndsAt]) } },
+        write: { Defaults[.lampFocusStartedAt] = $0?.start; Defaults[.lampFocusEndsAt] = $0?.end },
         add: { [outbox] s, e in try await outbox.add(start: s, end: e) })
     private lazy var model = LampDayModel { [unowned self] op in
         guard let client = makeClient() else { throw LampFailure.notConfigured }
@@ -93,30 +93,36 @@ final class LampStore: ObservableObject {
 
     private var length: TimeInterval { TimeInterval(Defaults[.lampFocusMinutes]) * 60 }
 
+    private static let bankFailedMessage = "Couldn't save the last focus block — check disk space, then try Start again"
+
     func startFocus() {
         Task {
             switch await bank.begin(length: length) {
             case .started: focusError = nil; tickFocus()
-            case .bankFailed: focusError = "Couldn't save the last focus block — check disk space, then try Start again"
+            case .bankFailed: focusError = Self.bankFailedMessage
             case .running: break
             }
         }
     }
 
+    /// A block that has already ended is banked, not thrown away.
     func stopFocus() {
-        Defaults[.lampFocusStartedAt] = nil
-        tickFocus()
+        Task {
+            let banked = await bank.stop(length: length)
+            focusError = bank.failed ? Self.bankFailedMessage : nil
+            if banked { await flushOutbox() }
+            tickFocus()
+        }
     }
 
     private func tickFocus() {
-        guard let start = Defaults[.lampFocusStartedAt] else {
+        guard let end = bank.saved(length: length)?.end else {
             clock.remaining = nil
             isFocusing = false
             focusTimer?.invalidate()
             focusTimer = nil
             return
         }
-        let end = start.addingTimeInterval(length)
         if Date() >= end {
             clock.remaining = nil
             isFocusing = false
@@ -124,7 +130,11 @@ final class LampStore: ObservableObject {
             focusTimer = nil
             // The bank adds to the outbox before forgetting the start, so a failed disk write
             // leaves the block to be banked again at the next launch instead of losing it.
-            Task { if await bank.bankEnded(length: length) { await flushOutbox() } }
+            Task {
+                let banked = await bank.bankEnded(length: length)
+                focusError = bank.failed ? Self.bankFailedMessage : nil
+                if banked { await flushOutbox() }
+            }
             return
         }
         clock.remaining = end.timeIntervalSinceNow

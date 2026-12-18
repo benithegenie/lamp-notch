@@ -48,9 +48,10 @@ public final class LampDayModel {
         await apply(op, key: key)
     }
 
-    /// True only when this add succeeded, so the caller clears its field only then.
+    /// True only when this add succeeded, so the caller clears its field only then. The same
+    /// title already queued or in flight is ignored (Enter pressed twice).
     public func addTask(_ title: String) async -> Bool {
-        await send(.addTask(title: title)) == true
+        await send(.addTask(title: title), key: "add:\(title)") == true
     }
 
     private func apply(_ op: LampOp?, key: String?) async -> Bool? {

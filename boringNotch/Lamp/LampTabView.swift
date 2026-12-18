@@ -7,12 +7,11 @@ struct LampTabView: View {
     @State private var newTitle = ""
 
     var body: some View {
-        Group {
-            if let failure = store.error { card(failure) } else { content }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .onAppear { store.startVisible() }
-        .onDisappear { store.stopVisible() }
+        // The error card stands in for the server's content only; focus is local and works offline.
+        content
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .onAppear { store.startVisible() }
+            .onDisappear { store.stopVisible() }
     }
 
     private func card(_ failure: LampFailure) -> some View {
@@ -32,10 +31,21 @@ struct LampTabView: View {
 
     private var content: some View {
         HStack(alignment: .top, spacing: 16) {
+            if let failure = store.error { card(failure) } else { tasks }
+            VStack(alignment: .leading, spacing: 6) {
+                if store.error == nil { practices } else { Spacer(minLength: 0) }
+                focus
+            }
+            .frame(maxWidth: .infinity)
+        }
+        .padding(.top, 4)
+    }
+
+    private var tasks: some View {
             VStack(alignment: .leading, spacing: 6) {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 4) {
-                        ForEach(store.day?.padTasks ?? [], id: \.id) { t in
+                        ForEach(store.day?.tasks ?? [], id: \.id) { t in
                             HStack(spacing: 6) {
                                 Button { Task { await store.toggleTask(t.id) } } label: {
                                     Image(systemName: t.done ? "checkmark.circle.fill" : "circle")
@@ -63,8 +73,9 @@ struct LampTabView: View {
                 }
             }
             .frame(maxWidth: .infinity)
+    }
 
-            VStack(alignment: .leading, spacing: 6) {
+    private var practices: some View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 4) {
                         ForEach(store.day?.practices ?? [], id: \.id) { p in
@@ -84,11 +95,6 @@ struct LampTabView: View {
                         }
                     }
                 }
-                focus
-            }
-            .frame(maxWidth: .infinity)
-        }
-        .padding(.top, 4)
     }
 
     private var focus: some View {
