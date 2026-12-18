@@ -281,23 +281,112 @@ final class LampCoreTests: XCTestCase {
     @MainActor func testSerialRunsOneAtATimeInOrder() async {
         let serial = LampSerial()
         var log: [String] = []
-        async let a: Int? = serial.run { log.append("a+"); try? await Task.sleep(nanoseconds: 30_000_000); log.append("a-"); return 1 }
-        async let b: Int? = serial.run { log.append("b+"); log.append("b-"); return 2 }
-        let (x, y) = await (a, b)
+        let (running, signal) = AsyncStream<Void>.makeStream()
+        var release: CheckedContinuation<Void, Never>?
+        let a = Task { await serial.run { () -> Int in
+            log.append("a+")
+            await withCheckedContinuation { release = $0; signal.yield() }
+            log.append("a-"); return 1
+        } }
+        var it = running.makeAsyncIterator()
+        await it.next()  // a is running and held
+        XCTAssertEqual(serial.pending, 1)
+        let b = Task { await serial.run { () -> Int in log.append("b+"); log.append("b-"); return 2 } }
+        while serial.pending < 2 { await Task.yield() }  // b is queued behind a
+        XCTAssertEqual(log, ["a+"])
+        release?.resume()
+        let x = await a.value, y = await b.value
         XCTAssertEqual(x, 1); XCTAssertEqual(y, 2)
         XCTAssertEqual(log, ["a+", "a-", "b+", "b-"])
+        XCTAssertEqual(serial.pending, 0)
     }
 
     @MainActor func testSerialIgnoresQueuedKeyThenAllowsItAgain() async {
         let serial = LampSerial()
         var runs = 0
-        async let first: Bool? = serial.run(key: "t1") { runs += 1; try? await Task.sleep(nanoseconds: 30_000_000); return true }
-        await Task.yield()
+        let (running, signal) = AsyncStream<Void>.makeStream()
+        var release: CheckedContinuation<Void, Never>?
+        let first = Task { await serial.run(key: "t1") { () -> Bool in
+            runs += 1
+            await withCheckedContinuation { release = $0; signal.yield() }
+            return true
+        } }
+        var it = running.makeAsyncIterator()
+        await it.next()  // the first holds its key
         let second = await serial.run(key: "t1") { runs += 1; return true }
         XCTAssertNil(second)  // double-click while the first is in flight
-        _ = await first
+        release?.resume()
+        _ = await first.value
         let third = await serial.run(key: "t1") { runs += 1; return true }
         XCTAssertEqual(third, true)
         XCTAssertEqual(runs, 2)
+    }
+
+    func testClientRequestTimesOutAfterTenSeconds() async throws {
+        let data = try fixture()
+        StubProtocol.handler = { _ in (200, data) }
+        _ = try await client().today()
+        XCTAssertEqual(StubProtocol.lastRequest?.timeoutInterval, 10)
+    }
+
+    func testVisibleTabs() {
+        let all = ["home", "shelf", "lamp"]
+        XCTAssertEqual(lampVisibleTabs(all, shelf: "shelf", showsShelf: false, current: "home"), ["home", "lamp"])
+        XCTAssertEqual(lampVisibleTabs(all, shelf: "shelf", showsShelf: false, current: "shelf"), all)
+        XCTAssertEqual(lampVisibleTabs(all, shelf: "shelf", showsShelf: true, current: "home"), all)
+    }
+
+    // MARK: day model
+
+    func day(_ date: String) -> LampDay {
+        let json = #"{"date":"\#(date)","quote":null,"practices":[],"practiceDone":0,"practiceTotal":0,"tasks":[],"focusTask":null}"#
+        return try! JSONDecoder().decode(LampDay.self, from: Data(json.utf8))
+    }
+
+    @MainActor func testModelFailedAddReturnsFalseAndSetsError() async {
+        let model = LampDayModel { _ in throw LampError.unauthorized }
+        let ok = await model.addTask("x")
+        XCTAssertFalse(ok)
+        guard case .client(.unauthorized)? = model.error else { return XCTFail("\(String(describing: model.error))") }
+        XCTAssertNil(model.day)
+    }
+
+    @MainActor func testModelSuccessfulAddReplacesDayAndClearsError() async {
+        var fail = true
+        let model = LampDayModel { _ in
+            if fail { throw LampError.server(status: 500, message: nil) }
+            return self.day("added")
+        }
+        await model.refresh()
+        XCTAssertNotNil(model.error)
+        fail = false
+        let ok = await model.addTask("x")
+        XCTAssertTrue(ok)
+        XCTAssertEqual(model.day?.date, "added")
+        XCTAssertNil(model.error)
+    }
+
+    @MainActor func testModelRefreshQueuedBehindWriteAppliesAfterIt() async {
+        let (running, signal) = AsyncStream<Void>.makeStream()
+        var release: CheckedContinuation<Void, Never>?
+        var refreshed = 0
+        let model = LampDayModel { op in
+            if op == nil { return self.day("refresh") }
+            await withCheckedContinuation { release = $0; signal.yield() }
+            return self.day("write")
+        }
+        model.onRefreshed = { refreshed += 1 }
+        let write = Task { await model.send(.toggleTask(id: 1), key: "t1") }
+        var it = running.makeAsyncIterator()
+        await it.next()  // the write is in flight
+        let refresh = Task { await model.refresh() }
+        while model.pending < 2 { await Task.yield() }  // the refresh is queued behind it
+        XCTAssertNil(model.day)
+        release?.resume()
+        _ = await write.value
+        await refresh.value
+        XCTAssertEqual(model.day?.date, "refresh")
+        XCTAssertEqual(refreshed, 1)
+        XCTAssertEqual(model.pending, 0)
     }
 }

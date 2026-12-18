@@ -63,6 +63,7 @@ public struct LampClient {
 
     private func run(_ body: Data?) async throws -> LampDay {
         var req = URLRequest(url: baseURL.appendingPathComponent("api/companion"))
+        req.timeoutInterval = 10  // requests run one at a time, so a dead server must not hold the queue for 60 s
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         if let body {
             req.httpMethod = "POST"

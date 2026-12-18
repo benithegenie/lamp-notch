@@ -1,11 +1,6 @@
 import Defaults
 import Foundation
 
-enum LampFailure {
-    case notConfigured
-    case client(LampError)
-}
-
 /// The per-second value lives apart so only the views showing it redraw each second.
 @MainActor
 final class LampClock: ObservableObject {
@@ -21,9 +16,11 @@ final class LampStore: ObservableObject {
     static let shared = LampStore()
     static let lengths = [15, 25, 45, 50]
 
-    @Published var day: LampDay?
-    @Published var error: LampFailure?
-    @Published var busy = false
+    @Published private(set) var day: LampDay?
+    @Published private(set) var error: LampFailure?
+    @Published private(set) var busy = false
+    /// Requests waiting or running; the tab shows "waiting…" while any are.
+    @Published private(set) var pending = 0
     @Published private(set) var isFocusing = false
     let clock = LampClock()
     /// Finished focus blocks not yet accepted by The Lamp, shown so a stuck one is never silent.
@@ -36,11 +33,19 @@ final class LampStore: ObservableObject {
         read: { Defaults[.lampFocusStartedAt] },
         write: { Defaults[.lampFocusStartedAt] = $0 },
         add: { [outbox] s, e in try await outbox.add(start: s, end: e) })
-    private let serial = LampSerial()
+    private lazy var model = LampDayModel { [unowned self] op in
+        guard let client = makeClient() else { throw LampFailure.notConfigured }
+        if let op { return try await client.send(op) }
+        return try await client.today()
+    }
     private var refreshTimer: Timer?
     private var focusTimer: Timer?
 
     private init() {
+        model.onChange = { [unowned self] in
+            day = model.day; error = model.error; busy = model.busy; pending = model.pending
+        }
+        model.onRefreshed = { [unowned self] in await flushOutbox() }
         tickFocus()
         Task { await flushOutbox() }
     }
@@ -55,37 +60,24 @@ final class LampStore: ObservableObject {
     // MARK: Day
 
     func refresh() async {
-        guard let client = makeClient() else { error = .notConfigured; return }
-        // Requests run one at a time, so this answer is the newest; a refresh already queued covers this one.
-        let ok = await serial.run(key: "refresh") { () -> Bool in
-            self.busy = true
-            defer { self.busy = false }
-            do { self.day = try await client.today(); self.error = nil; return true }
-            catch let e as LampError { self.error = .client(e); return false }
-            catch { return false }
-        }
-        if ok == true { await flushOutbox() }
+        guard makeClient() != nil else { model.error = .notConfigured; return }
+        await model.refresh()
     }
 
-    /// nil when the same item is already queued (a double-click), else whether the write succeeded.
-    @discardableResult
-    private func send(_ op: LampOp, key: String? = nil) async -> Bool? {
-        guard let client = makeClient() else { error = .notConfigured; return false }
-        return await serial.run(key: key) { () -> Bool in
-            self.busy = true
-            defer { self.busy = false }
-            do { self.day = try await client.send(op); self.error = nil; return true }
-            catch let e as LampError { self.error = .client(e); return false }
-            catch { return false }
-        }
+    func toggleTask(_ id: Int) async {
+        guard makeClient() != nil else { model.error = .notConfigured; return }
+        await model.send(.toggleTask(id: id), key: "t\(id)")
     }
 
-    func toggleTask(_ id: Int) async { await send(.toggleTask(id: id), key: "t\(id)") }
-    func togglePractice(_ id: Int) async { await send(.togglePractice(id: id), key: "p\(id)") }
+    func togglePractice(_ id: Int) async {
+        guard makeClient() != nil else { model.error = .notConfigured; return }
+        await model.send(.togglePractice(id: id), key: "p\(id)")
+    }
 
     /// True only when this add succeeded, so the caller clears its field only then.
     func addTask(_ title: String) async -> Bool {
-        await send(.addTask(title: title)) == true
+        guard makeClient() != nil else { model.error = .notConfigured; return false }
+        return await model.addTask(title)
     }
 
     func startVisible() {

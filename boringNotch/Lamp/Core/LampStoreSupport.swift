@@ -50,18 +50,27 @@ public final class LampFocusBank {
 public final class LampSerial {
     private var tail: Task<Void, Never>?
     private var keys = Set<String>()
+    /// Jobs waiting or running, so a slow server shows as waiting rather than as dead clicks.
+    public private(set) var pending = 0 { didSet { onChange?() } }
+    public var onChange: (() -> Void)?
 
     public init() {}
 
     public func run<T>(key: String? = nil, _ work: @escaping @MainActor () async -> T) async -> T? {
         if let key { guard keys.insert(key).inserted else { return nil } }
+        pending += 1
         let previous = tail
         let job = Task { @MainActor () -> T in
             await previous?.value
-            defer { if let key { self.keys.remove(key) } }
+            defer { if let key { self.keys.remove(key) }; self.pending -= 1 }
             return await work()
         }
         tail = Task { _ = await job.value }
         return await job.value
     }
+}
+
+/// The tabs to show: Shelf only when it is shown, or while it is the current view.
+public func lampVisibleTabs<V: Equatable>(_ all: [V], shelf: V, showsShelf: Bool, current: V) -> [V] {
+    all.filter { showsShelf || $0 != shelf || current == shelf }
 }
