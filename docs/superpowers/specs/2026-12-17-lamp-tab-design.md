@@ -73,8 +73,9 @@ while open), and the error card copy.
 ## Build notes (found in step 1)
 - Xcode 26.6 is installed but not the active developer dir: prefix commands with
   `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`.
-- The project uses synchronized folders (objectVersion 70): any `.swift` file under
-  `boringNotch/` is compiled into the app with no project-file edit.
+- Only some folders are synchronized: `private`, the XPC helper, and `boringNotch/Lamp`
+  (added for this work). A `.swift` file under `boringNotch/Lamp/` is compiled into the app
+  with no further project-file edit; anywhere else in `boringNotch/` it needs a file reference.
 - There is no test target. The pure-Foundation Lamp core lives in
   `boringNotch/Lamp/Core/` and a root `Package.swift` builds just that folder, so
   `swift test` runs its tests (`LampTests/`). Core code must not import AppKit,
