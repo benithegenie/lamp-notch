@@ -19,7 +19,7 @@ final class LampStore: ObservableObject {
     @Published private(set) var day: LampDay?
     @Published private(set) var error: LampFailure?
     @Published private(set) var busy = false
-    /// Requests waiting or running; the tab shows "waiting…" while any are.
+    /// Requests waiting or running; the tab shows "waiting…" while one is queued behind another.
     @Published private(set) var pending = 0
     @Published private(set) var isFocusing = false
     let clock = LampClock()
@@ -42,8 +42,8 @@ final class LampStore: ObservableObject {
     private var focusTimer: Timer?
 
     private init() {
-        model.onChange = { [unowned self] in
-            day = model.day; error = model.error; busy = model.busy; pending = model.pending
+        model.onChange = { [unowned self] s in
+            day = s.day; error = s.error; busy = s.busy; pending = s.pending
         }
         model.onRefreshed = { [unowned self] in await flushOutbox() }
         tickFocus()
@@ -60,23 +60,19 @@ final class LampStore: ObservableObject {
     // MARK: Day
 
     func refresh() async {
-        guard makeClient() != nil else { model.error = .notConfigured; return }
         await model.refresh()
     }
 
     func toggleTask(_ id: Int) async {
-        guard makeClient() != nil else { model.error = .notConfigured; return }
         await model.send(.toggleTask(id: id), key: "t\(id)")
     }
 
     func togglePractice(_ id: Int) async {
-        guard makeClient() != nil else { model.error = .notConfigured; return }
         await model.send(.togglePractice(id: id), key: "p\(id)")
     }
 
     /// True only when this add succeeded, so the caller clears its field only then.
     func addTask(_ title: String) async -> Bool {
-        guard makeClient() != nil else { model.error = .notConfigured; return false }
         return await model.addTask(title)
     }
 

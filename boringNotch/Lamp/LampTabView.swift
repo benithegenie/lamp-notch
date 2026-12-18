@@ -58,7 +58,7 @@ struct LampTabView: View {
                         guard !title.isEmpty else { return }
                         Task { if await store.addTask(title) { newTitle = "" } }
                     }
-                if store.pending > 0 {
+                if store.pending > 1 {
                     Text("waiting…").font(.caption2).foregroundStyle(.secondary)
                 }
             }

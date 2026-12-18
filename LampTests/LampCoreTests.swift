@@ -389,4 +389,59 @@ final class LampCoreTests: XCTestCase {
         XCTAssertEqual(refreshed, 1)
         XCTAssertEqual(model.pending, 0)
     }
+    @MainActor func testModelSnapshotIsCurrentOnEveryChange() async {
+        let (running, signal) = AsyncStream<Void>.makeStream()
+        var release: CheckedContinuation<Void, Never>?
+        var fail = false
+        var snaps: [LampDayModel.Snapshot] = []
+        let model = LampDayModel { op in
+            if fail { throw LampError.unauthorized }
+            if op == nil { return self.day("refresh") }
+            await withCheckedContinuation { release = $0; signal.yield() }
+            return self.day("write")
+        }
+        model.onChange = { s in
+            XCTAssertEqual(s.day?.date, model.day?.date)
+            XCTAssertEqual(String(describing: s.error), String(describing: model.error))
+            XCTAssertEqual(s.busy, model.busy)
+            XCTAssertEqual(s.pending, model.pending)
+            snaps.append(s)
+        }
+        await model.refresh()  // success
+        XCTAssertEqual(snaps.last?.day?.date, "refresh")
+        XCTAssertNil(snaps.last?.error)
+        XCTAssertEqual(snaps.last?.busy, false)
+        XCTAssertEqual(snaps.last?.pending, 0)
+
+        let write = Task { await model.send(.toggleTask(id: 1), key: "t1") }  // queued job
+        var it = running.makeAsyncIterator()
+        await it.next()
+        let refresh = Task { await model.refresh() }
+        while model.pending < 2 { await Task.yield() }
+        XCTAssertEqual(snaps.last?.pending, 2)
+        XCTAssertEqual(snaps.last?.busy, true)
+        release?.resume()
+        _ = await write.value
+        await refresh.value
+        XCTAssertEqual(snaps.last?.pending, 0)
+
+        fail = true
+        await model.refresh()  // failure
+        guard case .client(.unauthorized)? = snaps.last?.error else { return XCTFail("\(snaps)") }
+        XCTAssertEqual(snaps.last?.busy, false)
+        XCTAssertEqual(snaps.last?.day?.date, "refresh")
+    }
+
+    @MainActor func testModelNotConfiguredFlowsThroughModel() async {
+        var last: LampDayModel.Snapshot?
+        let model = LampDayModel { _ in throw LampFailure.notConfigured }
+        model.onChange = { last = $0 }
+        await model.refresh()
+        guard case .notConfigured? = model.error, case .notConfigured? = last?.error else { return XCTFail() }
+        _ = await model.send(.toggleTask(id: 1), key: "t1")
+        guard case .notConfigured? = last?.error else { return XCTFail() }
+        let ok = await model.addTask("x")
+        XCTAssertFalse(ok)
+        guard case .notConfigured? = model.error else { return XCTFail() }
+    }
 }

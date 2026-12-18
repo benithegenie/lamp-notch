@@ -9,18 +9,29 @@ public enum LampFailure: Error {
 /// (nil op = GET) so tests can stub it; `onChange` fires on every change for the app to publish.
 @MainActor
 public final class LampDayModel {
-    public private(set) var day: LampDay? { didSet { onChange?() } }
-    public var error: LampFailure? { didSet { onChange?() } }
-    public private(set) var busy = false { didSet { onChange?() } }
+    public struct Snapshot {
+        public let day: LampDay?
+        public let error: LampFailure?
+        public let busy: Bool
+        public let pending: Int
+    }
+
+    public private(set) var day: LampDay? { didSet { changed() } }
+    public private(set) var error: LampFailure? { didSet { changed() } }
+    public private(set) var busy = false { didSet { changed() } }
     public var pending: Int { serial.pending }
-    public var onChange: (() -> Void)? {
-        didSet { serial.onChange = { [weak self] in self?.onChange?() } }
+    public var onChange: ((Snapshot) -> Void)? {
+        didSet { serial.onChange = { [weak self] in self?.changed() } }
     }
     /// Runs after every successful refresh (the app flushes its focus outbox there).
     public var onRefreshed: (() async -> Void)?
 
     private let network: @MainActor (LampOp?) async throws -> LampDay
     private let serial = LampSerial()
+
+    private func changed() {
+        onChange?(Snapshot(day: day, error: error, busy: busy, pending: pending))
+    }
 
     public init(network: @escaping @MainActor (LampOp?) async throws -> LampDay) {
         self.network = network
