@@ -89,6 +89,16 @@ struct LampTabView: View {
     }
 
     private var focus: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            focusControl
+            if store.unsynced > 0 {
+                Text("\(store.unsynced) focus block\(store.unsynced == 1 ? "" : "s") waiting to sync")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var focusControl: some View {
         HStack {
             if store.isFocusing {
                 Text(store.remainingText).font(.callout.monospacedDigit())

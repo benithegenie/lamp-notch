@@ -15,6 +15,8 @@ final class LampStore: ObservableObject {
     @Published var error: LampFailure?
     @Published var busy = false
     @Published private(set) var remaining: TimeInterval?
+    /// Finished focus blocks not yet accepted by The Lamp, shown so a stuck one is never silent.
+    @Published private(set) var unsynced = 0
 
     private let outbox = LampFocusOutbox()
     private var refreshTimer: Timer?
@@ -106,13 +108,14 @@ final class LampStore: ObservableObject {
         }
         let end = start.addingTimeInterval(length)
         if Date() >= end {
-            Defaults[.lampFocusStartedAt] = nil
             remaining = nil
             focusTimer?.invalidate()
             focusTimer = nil
-            // Persist first; the flush may fail and the block stays queued.
+            // Persist to the outbox before forgetting the start, so a failed disk write leaves the
+            // block to be banked again at the next launch instead of losing it.
             Task {
-                try? await outbox.add(start: start, end: end)
+                do { try await outbox.add(start: start, end: end) } catch { return }
+                Defaults[.lampFocusStartedAt] = nil
                 await flushOutbox()
             }
             return
@@ -126,7 +129,9 @@ final class LampStore: ObservableObject {
     }
 
     private func flushOutbox() async {
+        unsynced = await outbox.pending.count
         guard let client = makeClient() else { return }
         await outbox.flush { op in _ = try await client.send(op) }
+        unsynced = await outbox.pending.count
     }
 }

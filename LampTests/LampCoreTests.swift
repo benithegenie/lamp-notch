@@ -120,10 +120,10 @@ final class LampCoreTests: XCTestCase {
         var n = 0
         await box.flush { _ in n += 1; if n == 2 { throw Boom() } }
         let left = await box.pending.count
-        XCTAssertEqual(left, 1)  // a failed block is kept; the ones around it still go out
+        XCTAssertEqual(left, 2)  // first sent; an unknown failure stops the pass and keeps the rest
         var sent = 0
         await box.flush { _ in sent += 1 }
-        XCTAssertEqual(sent, 1)
+        XCTAssertEqual(sent, 2)
         var extra = 0
         await box.flush { _ in extra += 1 }
         XCTAssertEqual(extra, 0)
@@ -186,11 +186,25 @@ final class LampCoreTests: XCTestCase {
         let t = Date(timeIntervalSince1970: 1_000_000)
         try await box.add(start: t, end: t.addingTimeInterval(60))
         try await box.add(start: t.addingTimeInterval(120), end: t.addingTimeInterval(180))
-        await box.flush { _ in throw LampError.server(status: 404, message: nil) }
+        let c = Counter()
+        await box.flush { _ in c.n += 1; throw LampError.server(status: 404, message: nil) }
+        XCTAssertEqual(c.n, 1)  // a wrong URL fails every block: stop after the first
         let left = await box.pending.count
         XCTAssertEqual(left, 2)
         let rejected = url.deletingLastPathComponent().appendingPathComponent("focus-rejected.json")
         XCTAssertFalse(FileManager.default.fileExists(atPath: rejected.path))
+    }
+
+    func testOutboxUnauthorizedStopsThePass() async throws {
+        let box = LampFocusOutbox(fileURL: tmpFile())
+        let t = Date(timeIntervalSince1970: 1_000_000)
+        try await box.add(start: t, end: t.addingTimeInterval(60))
+        try await box.add(start: t.addingTimeInterval(120), end: t.addingTimeInterval(180))
+        let c = Counter()
+        await box.flush { _ in c.n += 1; throw LampError.unauthorized }
+        XCTAssertEqual(c.n, 1)
+        let left = await box.pending.count
+        XCTAssertEqual(left, 2)
     }
 
     func testOutboxCorruptFileMovedAside() async throws {
