@@ -173,6 +173,19 @@ final class LampCoreTests: XCTestCase {
         XCTAssertEqual(kept, 1)
     }
 
+    func testOutboxNotFoundKeepsQueue() async throws {
+        let url = tmpFile()
+        let box = LampFocusOutbox(fileURL: url)
+        let t = Date(timeIntervalSince1970: 1_000_000)
+        try await box.add(start: t, end: t.addingTimeInterval(60))
+        try await box.add(start: t.addingTimeInterval(120), end: t.addingTimeInterval(180))
+        await box.flush { _ in throw LampError.server(status: 404, message: nil) }
+        let left = await box.pending.count
+        XCTAssertEqual(left, 2)
+        let rejected = url.deletingLastPathComponent().appendingPathComponent("focus-rejected.json")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: rejected.path))
+    }
+
     func testOutboxCorruptFileMovedAside() async throws {
         let url = tmpFile()
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)

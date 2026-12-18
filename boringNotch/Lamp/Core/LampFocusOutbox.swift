@@ -53,7 +53,7 @@ public actor LampFocusOutbox {
         while let b = blocks.first {
             do {
                 try await send(.bankFocusBlock(start: b.start, end: b.end))
-            } catch LampError.server(let status, _) where (400..<500).contains(status) && status != 408 && status != 429 {
+            } catch LampError.server(let status, _) where status == 400 {  // the only status bankFocusBlock returns for a bad block; others may be a wrong URL or old server
                 guard (try? reject(b)) != nil else { return }  // can't keep it safely: keep it queued
             } catch { return }
             blocks.removeFirst()
