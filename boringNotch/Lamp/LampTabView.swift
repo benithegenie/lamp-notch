@@ -91,6 +91,9 @@ struct LampTabView: View {
     private var focus: some View {
         VStack(alignment: .leading, spacing: 2) {
             focusControl
+            if let message = store.focusError {
+                Text(message).font(.caption2).foregroundStyle(.red)
+            }
             if store.unsynced > 0 {
                 Text("\(store.unsynced) focus block\(store.unsynced == 1 ? "" : "s") waiting to sync")
                     .font(.caption2).foregroundStyle(.secondary)

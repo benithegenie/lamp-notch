@@ -32,12 +32,14 @@ public final class LampFocusBank {
         return ok
     }
 
+    public enum BeginResult: Equatable { case started, running, bankFailed }
+
     /// Starts a block, first banking an ended one; refuses if that failed or one is still running.
-    public func begin(length: TimeInterval, now: Date = Date()) async -> Bool {
-        guard await bankEnded(length: length, now: now) else { return false }
-        if let s = read(), now < s.addingTimeInterval(length) { return false }
+    public func begin(length: TimeInterval, now: Date = Date()) async -> BeginResult {
+        guard await bankEnded(length: length, now: now) else { return .bankFailed }
+        if let s = read(), now < s.addingTimeInterval(length) { return .running }
         write(now)
-        return true
+        return .started
     }
 }
 
@@ -58,4 +60,16 @@ public struct LampRequestGate {
     public mutating func end(_ key: String?) { if let key { busy.remove(key) } }
 
     public func isLatest(_ n: Int) -> Bool { n == seq }
+
+    public struct Outcome: Equatable {
+        public let apply: Bool
+        public let refresh: Bool
+        public init(apply: Bool, refresh: Bool) { self.apply = apply; self.refresh = refresh }
+    }
+
+    /// Only the newest response touches `day`/`error`; a stale success asks for a refresh so the
+    /// day catches up with the change it made.
+    public func outcome(_ n: Int, succeeded: Bool) -> Outcome {
+        isLatest(n) ? Outcome(apply: true, refresh: false) : Outcome(apply: false, refresh: succeeded)
+    }
 }

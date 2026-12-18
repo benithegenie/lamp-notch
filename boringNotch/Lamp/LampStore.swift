@@ -28,6 +28,8 @@ final class LampStore: ObservableObject {
     let clock = LampClock()
     /// Finished focus blocks not yet accepted by The Lamp, shown so a stuck one is never silent.
     @Published private(set) var unsynced = 0
+    /// Set when Start could not bank the ended block; Start stays enabled so a retry re-banks.
+    @Published private(set) var focusError: String?
 
     private let outbox = LampFocusOutbox()
     private lazy var bank = LampFocusBank(
@@ -59,10 +61,18 @@ final class LampStore: ObservableObject {
         defer { busy = false }
         do {
             let fresh = try await client.today()
-            if gate.isLatest(n) { day = fresh }
-            error = nil
+            settle(n, fresh)
             await flushOutbox()
-        } catch let e as LampError { error = .client(e) } catch {}
+        } catch let e as LampError { settle(n, failure: e) } catch {}
+    }
+
+    /// Applies a response only if it is the newest; a stale success refreshes instead.
+    private func settle(_ n: Int, _ fresh: LampDay? = nil, failure: LampError? = nil) {
+        let o = gate.outcome(n, succeeded: failure == nil)
+        if o.apply {
+            if let failure { error = .client(failure) } else { day = fresh; error = nil }
+        }
+        if o.refresh { Task { await refresh() } }
     }
 
     private func send(_ op: LampOp, key: String? = nil) async {
@@ -73,9 +83,8 @@ final class LampStore: ObservableObject {
         defer { busy = false }
         do {
             let fresh = try await client.send(op)
-            if gate.isLatest(n) { day = fresh }
-            error = nil
-        } catch let e as LampError { error = .client(e) } catch {}
+            settle(n, fresh)
+        } catch let e as LampError { settle(n, failure: e) } catch {}
     }
 
     func toggleTask(_ id: Int) async { await send(.toggleTask(id: id), key: "t\(id)") }
@@ -105,7 +114,13 @@ final class LampStore: ObservableObject {
     private var length: TimeInterval { TimeInterval(Defaults[.lampFocusMinutes]) * 60 }
 
     func startFocus() {
-        Task { if await bank.begin(length: length) { tickFocus() } }
+        Task {
+            switch await bank.begin(length: length) {
+            case .started: focusError = nil; tickFocus()
+            case .bankFailed: focusError = "Couldn't save the last focus block — check disk space, then try Start again"
+            case .running: break
+            }
+        }
     }
 
     func stopFocus() {

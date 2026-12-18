@@ -253,7 +253,7 @@ final class LampCoreTests: XCTestCase {
         gate?.resume()
         _ = await banking.value
         let ok = await begun.value
-        XCTAssertTrue(ok)
+        XCTAssertEqual(ok, .started)
         XCTAssertEqual(cell.start, later)
         XCTAssertEqual(added.starts, [t0])
     }
@@ -264,7 +264,7 @@ final class LampCoreTests: XCTestCase {
         cell.start = t0
         let bank = LampFocusBank(read: { cell.start }, write: { cell.start = $0 }, add: { _, _ in throw Boom() })
         let ok = await bank.begin(length: 1500, now: t0.addingTimeInterval(2000))
-        XCTAssertFalse(ok)
+        XCTAssertEqual(ok, .bankFailed)
         XCTAssertEqual(cell.start, t0)
     }
 
@@ -278,5 +278,23 @@ final class LampCoreTests: XCTestCase {
         XCTAssertTrue(g.isLatest(b!))
         g.end("t1")
         XCTAssertNotNil(g.begin("t1"))
+    }
+
+    @MainActor func testBeginRefusesRunningBlockWithoutFailure() async {
+        let cell = Cell()
+        let t0 = Date(timeIntervalSince1970: 1_000_000)
+        cell.start = t0
+        let bank = LampFocusBank(read: { cell.start }, write: { cell.start = $0 }, add: { _, _ in })
+        let ok = await bank.begin(length: 1500, now: t0.addingTimeInterval(10))
+        XCTAssertEqual(ok, .running)
+    }
+
+    func testStaleSuccessAfterNewestFailureLeavesErrorAndRefreshes() {
+        var g = LampRequestGate()
+        let one = g.begin(nil)!
+        let two = g.begin(nil)!
+        XCTAssertEqual(g.outcome(two, succeeded: false), LampRequestGate.Outcome(apply: true, refresh: false))
+        XCTAssertEqual(g.outcome(one, succeeded: true), LampRequestGate.Outcome(apply: false, refresh: true))
+        XCTAssertEqual(g.outcome(one, succeeded: false), LampRequestGate.Outcome(apply: false, refresh: false))
     }
 }
