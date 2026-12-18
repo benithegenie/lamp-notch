@@ -120,10 +120,10 @@ final class LampCoreTests: XCTestCase {
         var n = 0
         await box.flush { _ in n += 1; if n == 2 { throw Boom() } }
         let left = await box.pending.count
-        XCTAssertEqual(left, 2)  // first removed, failed one and later kept
+        XCTAssertEqual(left, 1)  // a failed block is kept; the ones around it still go out
         var sent = 0
         await box.flush { _ in sent += 1 }
-        XCTAssertEqual(sent, 2)
+        XCTAssertEqual(sent, 1)
         var extra = 0
         await box.flush { _ in extra += 1 }
         XCTAssertEqual(extra, 0)
@@ -151,7 +151,7 @@ final class LampCoreTests: XCTestCase {
         XCTAssertEqual(left, 0)
     }
 
-    func testOutboxPermanentRejectionDoesNotStall() async throws {
+    func testOutboxFailingBlockDoesNotStallOrGetDropped() async throws {
         let url = tmpFile()
         let box = LampFocusOutbox(fileURL: url)
         let t = Date(timeIntervalSince1970: 1_000_000)
@@ -159,18 +159,25 @@ final class LampCoreTests: XCTestCase {
         let c = Counter()
         await box.flush { _ in
             c.n += 1
-            if c.n == 1 { throw LampError.server(status: 400, message: "bad") }
+            if c.n == 1 { throw LampError.server(status: 400, message: "db hiccup") }
         }
         XCTAssertEqual(c.n, 3)
-        let left = await box.pending.count
-        XCTAssertEqual(left, 0)
+        let left = await box.pending
+        XCTAssertEqual(left.map(\.start), [t])  // the 400 block stays queued, the rest were sent
         let rejected = url.deletingLastPathComponent().appendingPathComponent("focus-rejected.json")
-        XCTAssertTrue(FileManager.default.fileExists(atPath: rejected.path))
-        // transient failure keeps the block
+        XCTAssertFalse(FileManager.default.fileExists(atPath: rejected.path))
+    }
+
+    func testOutboxOfflineStopsThePass() async throws {
+        let box = LampFocusOutbox(fileURL: tmpFile())
+        let t = Date(timeIntervalSince1970: 1_000_000)
         try await box.add(start: t, end: t.addingTimeInterval(60))
-        await box.flush { _ in throw LampError.server(status: 503, message: nil) }
-        let kept = await box.pending.count
-        XCTAssertEqual(kept, 1)
+        try await box.add(start: t.addingTimeInterval(120), end: t.addingTimeInterval(180))
+        let c = Counter()
+        await box.flush { _ in c.n += 1; throw LampError.offline(underlying: URLError(.notConnectedToInternet)) }
+        XCTAssertEqual(c.n, 1)
+        let left = await box.pending.count
+        XCTAssertEqual(left, 2)
     }
 
     func testOutboxNotFoundKeepsQueue() async throws {

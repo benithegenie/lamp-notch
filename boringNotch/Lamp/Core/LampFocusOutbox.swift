@@ -38,9 +38,11 @@ public actor LampFocusOutbox {
 
     private var inFlight: Task<Void, Never>?
 
-    /// Sends in order; a block is dropped only after its send succeeds or is rejected for good
-    /// (then it is kept in focus-rejected.json). Other failures stop the flush. A second caller
-    /// while one is running waits for it instead of sending the same block again.
+    /// Tries every queued block and drops one only after the server accepts it. A failed block
+    /// stays queued and the rest are still tried: resends are harmless (the server dedupes on
+    /// start time), and The Lamp answers 400 for transient database failures too, so no status
+    /// can mean "bad for good". Offline or a refused token stops the pass. A second caller while
+    /// one is running waits for it instead of sending the same block again.
     public func flush(using send: @escaping @Sendable (LampOp) async throws -> Void) async {
         if let t = inFlight { await t.value; return }
         let t = Task { await self.drain(send) }
@@ -50,22 +52,15 @@ public actor LampFocusOutbox {
     }
 
     private func drain(_ send: @Sendable (LampOp) async throws -> Void) async {
-        while let b = blocks.first {
+        for b in blocks {
             do {
                 try await send(.bankFocusBlock(start: b.start, end: b.end))
-            } catch LampError.server(let status, _) where status == 400 {  // the only status bankFocusBlock returns for a bad block; others may be a wrong URL or old server
-                guard (try? reject(b)) != nil else { return }  // can't keep it safely: keep it queued
-            } catch { return }
-            blocks.removeFirst()
+            } catch LampError.offline, LampError.unauthorized {
+                return
+            } catch { continue }
+            blocks.removeAll { $0 == b }  // by value: add() may have appended during the await
             try? save()
         }
-    }
-
-    private func reject(_ b: Block) throws {
-        let url = fileURL.deletingLastPathComponent().appendingPathComponent("focus-rejected.json")
-        var all = (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode([Block].self, from: $0) } ?? []
-        all.append(b)
-        try JSONEncoder().encode(all).write(to: url, options: .atomic)
     }
 
     private func save() throws {
