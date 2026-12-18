@@ -198,5 +198,10 @@ extension Defaults.Keys {
         }
     }
 
+    // MARK: Lamp
+    static let lampBaseURL = Key<String>("lampBaseURL", default: "")
+    static let lampFocusMinutes = Key<Int>("lampFocusMinutes", default: 25)
+    static let lampFocusStartedAt = Key<Date?>("lampFocusStartedAt", default: nil)
+
     static let didClearLegacyURLCacheV1 = Key<Bool>("didClearLegacyURLCache_v1", default: false)
 }
