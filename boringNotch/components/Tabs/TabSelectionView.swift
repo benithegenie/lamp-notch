@@ -26,7 +26,7 @@ struct TabSelectionView: View {
     @Namespace var animation
     var body: some View {
         HStack(spacing: 0) {
-            ForEach(tabs.filter { showsShelf || $0.view != .shelf }) { tab in
+            ForEach(tabs.filter { showsShelf || $0.view != .shelf || coordinator.currentView == .shelf }) { tab in
                     TabButton(label: tab.label, icon: tab.icon, selected: coordinator.currentView == tab.view) {
                         withAnimation(.smooth) {
                             coordinator.currentView = tab.view

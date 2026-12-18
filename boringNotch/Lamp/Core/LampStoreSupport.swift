@@ -43,33 +43,25 @@ public final class LampFocusBank {
     }
 }
 
-/// Ignores a repeat of a request that is still in flight and tells which response is the newest.
-public struct LampRequestGate {
-    private var busy = Set<String>()
-    private var seq = 0
+/// Runs requests one at a time, in the order they were asked for, so every response is the
+/// newest and can be applied as it is. A request whose key is already waiting or running is
+/// ignored (a double-click), and the caller gets nil.
+@MainActor
+public final class LampSerial {
+    private var tail: Task<Void, Never>?
+    private var keys = Set<String>()
 
     public init() {}
 
-    /// nil when `key` is already in flight; otherwise this request's sequence number.
-    public mutating func begin(_ key: String?) -> Int? {
-        if let key { guard busy.insert(key).inserted else { return nil } }
-        seq += 1
-        return seq
-    }
-
-    public mutating func end(_ key: String?) { if let key { busy.remove(key) } }
-
-    public func isLatest(_ n: Int) -> Bool { n == seq }
-
-    public struct Outcome: Equatable {
-        public let apply: Bool
-        public let refresh: Bool
-        public init(apply: Bool, refresh: Bool) { self.apply = apply; self.refresh = refresh }
-    }
-
-    /// Only the newest response touches `day`/`error`; a stale success asks for a refresh so the
-    /// day catches up with the change it made.
-    public func outcome(_ n: Int, succeeded: Bool) -> Outcome {
-        isLatest(n) ? Outcome(apply: true, refresh: false) : Outcome(apply: false, refresh: succeeded)
+    public func run<T>(key: String? = nil, _ work: @escaping @MainActor () async -> T) async -> T? {
+        if let key { guard keys.insert(key).inserted else { return nil } }
+        let previous = tail
+        let job = Task { @MainActor () -> T in
+            await previous?.value
+            defer { if let key { self.keys.remove(key) } }
+            return await work()
+        }
+        tail = Task { _ = await job.value }
+        return await job.value
     }
 }

@@ -268,18 +268,6 @@ final class LampCoreTests: XCTestCase {
         XCTAssertEqual(cell.start, t0)
     }
 
-    func testGateIgnoresInFlightKeyAndTracksNewest() {
-        var g = LampRequestGate()
-        let a = g.begin("t1")
-        XCTAssertNotNil(a)
-        XCTAssertNil(g.begin("t1"))
-        let b = g.begin("t2")
-        XCTAssertFalse(g.isLatest(a!))
-        XCTAssertTrue(g.isLatest(b!))
-        g.end("t1")
-        XCTAssertNotNil(g.begin("t1"))
-    }
-
     @MainActor func testBeginRefusesRunningBlockWithoutFailure() async {
         let cell = Cell()
         let t0 = Date(timeIntervalSince1970: 1_000_000)
@@ -289,12 +277,27 @@ final class LampCoreTests: XCTestCase {
         XCTAssertEqual(ok, .running)
     }
 
-    func testStaleSuccessAfterNewestFailureLeavesErrorAndRefreshes() {
-        var g = LampRequestGate()
-        let one = g.begin(nil)!
-        let two = g.begin(nil)!
-        XCTAssertEqual(g.outcome(two, succeeded: false), LampRequestGate.Outcome(apply: true, refresh: false))
-        XCTAssertEqual(g.outcome(one, succeeded: true), LampRequestGate.Outcome(apply: false, refresh: true))
-        XCTAssertEqual(g.outcome(one, succeeded: false), LampRequestGate.Outcome(apply: false, refresh: false))
+
+    @MainActor func testSerialRunsOneAtATimeInOrder() async {
+        let serial = LampSerial()
+        var log: [String] = []
+        async let a: Int? = serial.run { log.append("a+"); try? await Task.sleep(nanoseconds: 30_000_000); log.append("a-"); return 1 }
+        async let b: Int? = serial.run { log.append("b+"); log.append("b-"); return 2 }
+        let (x, y) = await (a, b)
+        XCTAssertEqual(x, 1); XCTAssertEqual(y, 2)
+        XCTAssertEqual(log, ["a+", "a-", "b+", "b-"])
+    }
+
+    @MainActor func testSerialIgnoresQueuedKeyThenAllowsItAgain() async {
+        let serial = LampSerial()
+        var runs = 0
+        async let first: Bool? = serial.run(key: "t1") { runs += 1; try? await Task.sleep(nanoseconds: 30_000_000); return true }
+        await Task.yield()
+        let second = await serial.run(key: "t1") { runs += 1; return true }
+        XCTAssertNil(second)  // double-click while the first is in flight
+        _ = await first
+        let third = await serial.run(key: "t1") { runs += 1; return true }
+        XCTAssertEqual(third, true)
+        XCTAssertEqual(runs, 2)
     }
 }

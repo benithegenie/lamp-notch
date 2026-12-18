@@ -36,7 +36,7 @@ final class LampStore: ObservableObject {
         read: { Defaults[.lampFocusStartedAt] },
         write: { Defaults[.lampFocusStartedAt] = $0 },
         add: { [outbox] s, e in try await outbox.add(start: s, end: e) })
-    private var gate = LampRequestGate()
+    private let serial = LampSerial()
     private var refreshTimer: Timer?
     private var focusTimer: Timer?
 
@@ -56,44 +56,36 @@ final class LampStore: ObservableObject {
 
     func refresh() async {
         guard let client = makeClient() else { error = .notConfigured; return }
-        guard let n = gate.begin(nil) else { return }
-        busy = true
-        defer { busy = false }
-        do {
-            let fresh = try await client.today()
-            settle(n, fresh)
-            await flushOutbox()
-        } catch let e as LampError { settle(n, failure: e) } catch {}
-    }
-
-    /// Applies a response only if it is the newest; a stale success refreshes instead.
-    private func settle(_ n: Int, _ fresh: LampDay? = nil, failure: LampError? = nil) {
-        let o = gate.outcome(n, succeeded: failure == nil)
-        if o.apply {
-            if let failure { error = .client(failure) } else { day = fresh; error = nil }
+        // Requests run one at a time, so this answer is the newest; a refresh already queued covers this one.
+        let ok = await serial.run(key: "refresh") { () -> Bool in
+            self.busy = true
+            defer { self.busy = false }
+            do { self.day = try await client.today(); self.error = nil; return true }
+            catch let e as LampError { self.error = .client(e); return false }
+            catch { return false }
         }
-        if o.refresh { Task { await refresh() } }
+        if ok == true { await flushOutbox() }
     }
 
-    private func send(_ op: LampOp, key: String? = nil) async {
-        guard let client = makeClient() else { error = .notConfigured; return }
-        guard let n = gate.begin(key) else { return }  // same item still in flight: ignore the click
-        defer { gate.end(key) }
-        busy = true
-        defer { busy = false }
-        do {
-            let fresh = try await client.send(op)
-            settle(n, fresh)
-        } catch let e as LampError { settle(n, failure: e) } catch {}
+    /// nil when the same item is already queued (a double-click), else whether the write succeeded.
+    @discardableResult
+    private func send(_ op: LampOp, key: String? = nil) async -> Bool? {
+        guard let client = makeClient() else { error = .notConfigured; return false }
+        return await serial.run(key: key) { () -> Bool in
+            self.busy = true
+            defer { self.busy = false }
+            do { self.day = try await client.send(op); self.error = nil; return true }
+            catch let e as LampError { self.error = .client(e); return false }
+            catch { return false }
+        }
     }
 
     func toggleTask(_ id: Int) async { await send(.toggleTask(id: id), key: "t\(id)") }
     func togglePractice(_ id: Int) async { await send(.togglePractice(id: id), key: "p\(id)") }
 
-    /// Returns true on success so the caller can clear its field.
+    /// True only when this add succeeded, so the caller clears its field only then.
     func addTask(_ title: String) async -> Bool {
-        await send(.addTask(title: title))
-        return error == nil
+        await send(.addTask(title: title)) == true
     }
 
     func startVisible() {

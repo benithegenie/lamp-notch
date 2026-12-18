@@ -20,8 +20,6 @@ struct BoringHeader: View {
                 // The Lamp tab is one more reason to show the bar while open; Shelf keeps its own rule.
                 if showsShelf || vm.notchState == .open {
                     TabSelectionView(showsShelf: showsShelf)
-                } else if vm.notchState == .open {
-                    EmptyView()
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
