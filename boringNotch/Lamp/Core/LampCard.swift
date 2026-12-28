@@ -72,9 +72,9 @@ public func lampNoteText(_ text: String) -> String {
     return cut
 }
 
-public func lampFaceLine(isFocusing: Bool, blocksToday: Int?) -> String? {
+public func lampFaceLine(isFocusing: Bool, blocksToday: Int?, blockPending: Bool) -> String? {
     if isFocusing { return "Don't half-ass it." }
-    return blocksToday == 0 ? "If my life was a movie, what would the audience be screaming right now?" : nil
+    return !blockPending && blocksToday == 0 ? "If my life was a movie, what would the audience be screaming right now?" : nil
 }
 
 /// The "Next time start with…" offer after a block of at least a minute on a task. A block is

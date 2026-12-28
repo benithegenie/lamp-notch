@@ -36,7 +36,7 @@ final class LampStore: ObservableObject {
         didSet { if note.draft != restartDraft { note.draft = restartDraft } }
     }
     private lazy var note = LampRestartNote(
-        refresh: { [unowned self] in await refresh() },
+        refresh: { [unowned self] in await model.fetch() },  // not waiting for the outbox
         focusTaskId: { [unowned self] in day?.focusTask?.id },
         isFocusing: { [unowned self] in isFocusing },
         send: { [unowned self] op in await model.send(op, key: "restart") })
@@ -160,14 +160,10 @@ final class LampStore: ObservableObject {
 
     /// A block that has already ended is banked, not thrown away.
     func stopFocus() {
-        // Read before bank.stop, which forgets the start. An ended block is reported by the phases.
-        let now = Date()
-        let running = isFocusing ? bank.saved(length: length) : nil
         Task {
-            let banked = await bank.stop(length: length, now: now)
+            let banked = await phases.stop()
             focusError = bank.failed ? Self.bankFailedMessage : nil
             tickFocus()  // before the flush, so Done closes the peek without waiting for the network
-            if let running { Task { await note.blockEnded(start: running.start, end: min(now, running.end)) } }
             if banked { await flushOutbox() }
         }
     }
@@ -213,8 +209,8 @@ final class LampStore: ObservableObject {
         await countUnsynced()
         guard let client = makeClient() else { return }
         let delivered = await outbox.flush { op in _ = try await client.send(op) }
-        await countUnsynced()
         if delivered { await model.reload() }  // for the block count
+        await countUnsynced()  // after the reload: a delivered block stays pending until the day counts it
     }
 
     private func countUnsynced() async {

@@ -28,7 +28,7 @@ public final class LampDayModel {
 
     private let network: @MainActor (LampOp?) async throws -> LampDay
     private let serial = LampSerial()
-    private var refreshing: Task<Void, Never>?
+    private var fetching: Task<Bool, Never>?
     /// The newest focus choice not yet answered.
     private var queuedFocus: (tapped: Int, target: Int?, number: Int)?
     private var focusChoices = 0
@@ -41,13 +41,21 @@ public final class LampDayModel {
         self.network = network
     }
 
-    /// Callers during a refresh wait for it, so none returns with the old day.
+    /// The GET alone, returning once the day is set. Callers during one wait for it, so none
+    /// returns with the old day.
+    @discardableResult
+    public func fetch() async -> Bool {
+        if let fetching { return await fetching.value }
+        let task = Task { () -> Bool in
+            defer { self.fetching = nil }
+            return await self.apply(nil, key: nil) == true
+        }
+        fetching = task
+        return await task.value
+    }
+
     public func refresh() async {
-        if let refreshing { return await refreshing.value }
-        let task = Task { await self.reload() }
-        refreshing = task
-        await task.value
-        refreshing = nil
+        if await fetch() { await onRefreshed?() }
     }
 
     /// Always queues a new GET and never joins a running refresh, whose answer may predate a write

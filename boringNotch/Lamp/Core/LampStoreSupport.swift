@@ -131,6 +131,18 @@ public final class LampFocusPhases {
         ended(start, end)
     }
 
+    /// Stops the block and reports it, unless its end already was. True when it was banked.
+    public func stop() async -> Bool {
+        let now = now(), length = length()
+        // Read before bank.stop, which forgets the start. `state`, not the bank's phase: the
+        // end may have passed since the last tick, and then no later tick would see the block.
+        let running = state.isFocusing ? bank.saved(length: length) : nil
+        if let running, now >= running.end { reported = (running.start, running.end) }
+        let banked = await bank.stop(length: length, now: now)
+        if let running { ended(running.start, min(now, running.end)) }
+        return banked
+    }
+
     /// Returns the effect it started, if any, so tests can wait for it.
     @discardableResult
     public func tick() -> Task<Void, Never>? {

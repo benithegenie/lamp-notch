@@ -872,11 +872,16 @@ final class LampCoreTests: XCTestCase {
     }
 
     func testFaceLine() {
-        XCTAssertEqual(lampFaceLine(isFocusing: true, blocksToday: nil), "Don't half-ass it.")
-        XCTAssertEqual(lampFaceLine(isFocusing: false, blocksToday: 0),
-                       "If my life was a movie, what would the audience be screaming right now?")
-        XCTAssertNil(lampFaceLine(isFocusing: false, blocksToday: 1))
-        XCTAssertNil(lampFaceLine(isFocusing: false, blocksToday: nil))
+        let before = "If my life was a movie, what would the audience be screaming right now?"
+        func line(_ focusing: Bool, _ blocks: Int?, pending: Bool = false) -> String? {
+            lampFaceLine(isFocusing: focusing, blocksToday: blocks, blockPending: pending)
+        }
+        XCTAssertEqual(line(true, nil), "Don't half-ass it.")
+        XCTAssertEqual(line(true, 0, pending: true), "Don't half-ass it.")
+        XCTAssertEqual(line(false, 0), before)
+        XCTAssertNil(line(false, 0, pending: true))
+        XCTAssertNil(line(false, 1))
+        XCTAssertNil(line(false, nil))
     }
 
     func testRestartOffer() {
@@ -944,6 +949,43 @@ final class LampCoreTests: XCTestCase {
         await phases.tick()?.value
         await phases.tick()?.value  // the bank failed, so the block is still due
         XCTAssertEqual(ends, [[t0, t0.addingTimeInterval(1500)]])
+    }
+
+    @MainActor func testPhasesStopReportsARunningBlockOnce() async {
+        let log = Phases(t0)
+        var ends: [[Date]] = []
+        let (_, phases) = phases(running(), log) { ends.append([$0, $1]) }
+        phases.tick()
+        log.now = t0.addingTimeInterval(90)
+        _ = await phases.stop()
+        await phases.tick()?.value
+        XCTAssertEqual(ends, [[t0, t0.addingTimeInterval(90)]])
+    }
+
+    @MainActor func testPhasesStopDoesNotReportAnEndedBlockAgain() async {
+        let log = Phases(t0.addingTimeInterval(1500))
+        var ends: [[Date]] = []
+        let (_, phases) = phases(running(), log) { ends.append([$0, $1]) }
+        await phases.tick()?.value
+        let banked = await phases.stop()
+        await phases.tick()?.value
+        XCTAssertTrue(banked)
+        XCTAssertEqual(ends, [[t0, t0.addingTimeInterval(1500)]])
+    }
+
+    @MainActor func testPhasesStopPastAnUntickedEndReportsThePlannedEndOnce() async {
+        for fails in [false, true] {
+            let log = Phases(t0)
+            var ends: [[Date]] = []
+            let (_, phases) = phases(running(), log, ended: { ends.append([$0, $1]) },
+                                     add: { if fails { throw Boom() } })
+            phases.tick()
+            log.now = t0.addingTimeInterval(1505)
+            let banked = await phases.stop()
+            await phases.tick()?.value
+            XCTAssertEqual(banked, !fails)
+            XCTAssertEqual(ends, [[t0, t0.addingTimeInterval(1500)]], "fails: \(fails)")
+        }
     }
 
     func testDeleteAndRestartNoteEncoding() throws {
@@ -1060,6 +1102,29 @@ final class LampCoreTests: XCTestCase {
         server.note.running()
         await block(server)
         XCTAssertNil(server.note.offer)
+    }
+
+    @MainActor func testRestartNoteReadsTheTaskBeforeTheOutboxIsDelivered() async {
+        var taskId = 1
+        let model = LampDayModel { op in
+            if op != nil { taskId = 2 }
+            return self.focusDay(taskId)
+        }
+        var release: CheckedContinuation<Void, Never>?
+        model.onRefreshed = { await withCheckedContinuation { release = $0 } }  // delivering the outbox
+        let note = LampRestartNote(
+            refresh: { await model.fetch() }, focusTaskId: { model.day?.focusTask?.id },
+            isFocusing: { false }, send: { await model.send($0) })
+        let ended = Task { await note.blockEnded(start: self.t0, end: self.t0.addingTimeInterval(60)) }
+        while model.day == nil { await Task.yield() }
+        let refresh = Task { await model.refresh() }
+        while release == nil { await Task.yield() }
+        _ = await model.send(.setFocusTask(id: 2))
+        release?.resume()
+        release = nil
+        await ended.value
+        await refresh.value
+        XCTAssertEqual(note.offer?.taskId, 1)
     }
 
     // MARK: refresh and reload

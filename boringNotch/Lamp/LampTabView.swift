@@ -54,7 +54,8 @@ struct LampTabView: View {
             } else {
                 // An older server sends no `focus`: no line and no streak.
                 if let stats = store.day?.focus,
-                   let line = lampFaceLine(isFocusing: store.isFocusing, blocksToday: stats.today) {
+                   let line = lampFaceLine(isFocusing: store.isFocusing, blocksToday: stats.today,
+                                           blockPending: store.isFocusEnded || store.unsynced > 0) {
                     Text(line).font(.caption).italic().foregroundStyle(.secondary).lineLimit(2)
                 }
                 now
