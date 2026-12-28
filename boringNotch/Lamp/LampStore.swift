@@ -112,7 +112,7 @@ final class LampStore: ObservableObject {
 
     private var length: TimeInterval { TimeInterval(Defaults[.lampFocusMinutes]) * 60 }
 
-    private static let bankFailedMessage = "Couldn't save the last focus block — check disk space, then try Start again"
+    private static let bankFailedMessage = "Couldn't save the last focus block — check disk space, then try again"
 
     func startFocus() {
         Task {
