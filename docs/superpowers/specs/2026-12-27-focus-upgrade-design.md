@@ -1,6 +1,6 @@
 # Focus upgrade: task, next step, end peek, +5 min
 
-Status: awaiting owner approval. Branch `feat/focus-upgrade`, from `feat/lamp-tab` (PR 1, still open).
+Status: approved 2026-12-28, implemented on this branch. Branch `feat/focus-upgrade`, from `feat/lamp-tab` (PR 1, still open).
 
 ## Why
 The notch timer says how long is left, not what the block is for, and ends without a signal.

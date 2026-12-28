@@ -14,6 +14,10 @@ struct LampFocusPeek: View {
                 Button("+5 min") { store.extendFocus() }
                 Button("Done") { store.stopFocus() }
             }
+            if let message = store.focusError {
+                Text(message).font(.caption2).foregroundStyle(.red)
+                    .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+            }
         }
         .foregroundStyle(.gray)
         .frame(width: 300)

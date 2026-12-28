@@ -144,8 +144,9 @@ final class LampStore: ObservableObject {
     }
 
     private func show(_ state: LampFocusPhases.State) {
-        isFocusing = state.isFocusing
-        isFocusEnded = state.isEnded
+        // @Published notifies on every assignment, and this runs each second.
+        if isFocusing != state.isFocusing { isFocusing = state.isFocusing }
+        if isFocusEnded != state.isEnded { isFocusEnded = state.isEnded }
         if state.ticking {
             clock.remaining = state.remaining
             startTimer()
