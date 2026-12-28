@@ -41,7 +41,9 @@ Done, or 20 s passing, banks the block through the existing outbox. +5 min retur
   shows the peek if still inside the 20 s.
 - Mac asleep past the window: banked on wake, no peek.
 - +5 min once banking has begun, or after the window: refused, block unchanged.
-- Stop while running still drops the block, as today.
+- Stop before the originally chosen length has passed drops the block, as today. Stop after it, on an
+  extended block, saves the time actually worked (start to the click), so a finished block is never lost.
+  (Added 2026-12-28 after review; the approved text dropped it.)
 - `hideOnClosed` (full screen) hides the peek, as it hides the countdown. The block still banks.
 
 ## Where it goes
