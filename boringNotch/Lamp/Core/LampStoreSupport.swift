@@ -89,8 +89,8 @@ public final class LampFocusBank {
     }
 }
 
-/// Follows the bank's phase on every tick: what the UI shows, one refresh on entering the
-/// ended phase, and banking once the block is due.
+/// Follows the bank's phase on every tick: what the UI shows, reporting an ended block,
+/// and banking once the block is due.
 @MainActor
 public final class LampFocusPhases {
     public struct State: Equatable {
@@ -106,18 +106,41 @@ public final class LampFocusPhases {
     private let now: () -> Date
     private let length: () -> TimeInterval
     private let publish: (State) -> Void
-    private let refresh: () async -> Void
     private let banked: (Bool) async -> Void
+    private let ended: (Date, Date) -> Void
+    /// The block last reported as ended; an extension moves its end, so it is reported again.
+    private var reported: (start: Date, end: Date)?
 
     public init(bank: LampFocusBank, now: @escaping () -> Date, length: @escaping () -> TimeInterval,
-                publish: @escaping (State) -> Void, refresh: @escaping () async -> Void,
-                banked: @escaping (Bool) async -> Void) {
+                publish: @escaping (State) -> Void,
+                banked: @escaping (Bool) async -> Void,
+                ended: @escaping (Date, Date) -> Void = { _, _ in }) {
         self.bank = bank
         self.now = now
         self.length = length
         self.publish = publish
-        self.refresh = refresh
         self.banked = banked
+        self.ended = ended
+    }
+
+    /// Called before banking, which clears the saved start.
+    private func report(length: TimeInterval) {
+        guard let (start, end, _) = bank.saved(length: length),
+              reported?.start != start || reported?.end != end else { return }
+        reported = (start, end)
+        ended(start, end)
+    }
+
+    /// Stops the block and reports it, unless its end already was. True when it was banked.
+    public func stop() async -> Bool {
+        let now = now(), length = length()
+        // Read before bank.stop, which forgets the start. `state`, not the bank's phase: the
+        // end may have passed since the last tick, and then no later tick would see the block.
+        let running = state.isFocusing ? bank.saved(length: length) : nil
+        if let running, now >= running.end { reported = (running.start, running.end) }
+        let banked = await bank.stop(length: length, now: now)
+        if let running { ended(running.start, min(now, running.end)) }
+        return banked
     }
 
     /// Returns the effect it started, if any, so tests can wait for it.
@@ -131,9 +154,10 @@ public final class LampFocusPhases {
         case .running(let end):
             next = State(isFocusing: true, remaining: end.timeIntervalSince(now), ticking: true)
         case .ended:
+            report(length: length)
             next = State(isEnded: true, ticking: true)
-            if !state.isEnded { effect = Task { await self.refresh() } }
         case .due:
+            report(length: length)
             // The bank adds to the outbox before forgetting the start, so a failed disk write
             // leaves the block to be banked again at the next launch instead of losing it.
             effect = Task { await self.banked(await self.bank.bankEnded(length: length, now: now)) }

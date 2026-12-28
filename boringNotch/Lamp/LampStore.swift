@@ -1,3 +1,4 @@
+import AppKit
 import Defaults
 import Foundation
 
@@ -29,6 +30,16 @@ final class LampStore: ObservableObject {
     @Published private(set) var unsynced = 0
     /// Set when an ended block could not be banked; Start stays enabled so a retry re-banks.
     @Published private(set) var focusError: String?
+    /// The "Next time start with…" offer.
+    @Published private(set) var restart: LampRestartOffer.Offer?
+    @Published var restartDraft = "" {
+        didSet { if note.draft != restartDraft { note.draft = restartDraft } }
+    }
+    private lazy var note = LampRestartNote(
+        refresh: { [unowned self] in await model.fetch() },  // not waiting for the outbox
+        focusTaskId: { [unowned self] in day?.focusTask?.id },
+        isFocusing: { [unowned self] in isFocusing },
+        send: { [unowned self] op in await model.send(op, key: "restart") })
 
     private let outbox = LampFocusOutbox()
     private lazy var bank = LampFocusBank(
@@ -42,11 +53,11 @@ final class LampStore: ObservableObject {
     private lazy var phases = LampFocusPhases(
         bank: bank, now: { Date() }, length: { [unowned self] in length },
         publish: { [unowned self] in show($0) },
-        refresh: { [unowned self] in await refresh() },
         banked: { [unowned self] banked in
             focusError = bank.failed ? Self.bankFailedMessage : nil
             if banked { await flushOutbox() }
-        })
+        },
+        ended: { [unowned self] start, end in Task { await note.blockEnded(start: start, end: end) } })
     private lazy var model = LampDayModel { [unowned self] op in
         guard let client = makeClient() else { throw LampFailure.notConfigured }
         if let op { return try await client.send(op) }
@@ -57,9 +68,16 @@ final class LampStore: ObservableObject {
 
     private init() {
         model.onChange = { [unowned self] s in
-            day = s.day; error = s.error; busy = s.busy; pending = s.pending
+            if day != s.day { day = s.day }
+            if error != nil || s.error != nil { error = s.error }  // not Equatable
+            if busy != s.busy { busy = s.busy }
+            if pending != s.pending { pending = s.pending }
         }
         model.onRefreshed = { [unowned self] in await flushOutbox() }
+        note.onChange = { [unowned self] in
+            if restartDraft != note.draft { restartDraft = note.draft }
+            if restart != note.offer { restart = note.offer }
+        }
         tickFocus()
         Task { await flushOutbox() }
     }
@@ -95,6 +113,22 @@ final class LampStore: ObservableObject {
         return await model.addTask(title)
     }
 
+    func deleteTask(_ id: Int) async {
+        if await model.send(.deleteTask(id: id), key: "d\(id)") == true { note.taskDeleted(id) }
+    }
+
+    func openLamp() {
+        guard let url = URL(string: Defaults[.lampBaseURL]),
+              url.scheme == "http" || url.scheme == "https", url.host != nil else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    // MARK: Restart note
+
+    func sendRestart() async {
+        await note.sendDraft()
+    }
+
     func startVisible() {
         refreshTimer?.invalidate()
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { _ in
@@ -127,7 +161,7 @@ final class LampStore: ObservableObject {
     /// A block that has already ended is banked, not thrown away.
     func stopFocus() {
         Task {
-            let banked = await bank.stop(length: length)
+            let banked = await phases.stop()
             focusError = bank.failed ? Self.bankFailedMessage : nil
             tickFocus()  // before the flush, so Done closes the peek without waiting for the network
             if banked { await flushOutbox() }
@@ -147,6 +181,9 @@ final class LampStore: ObservableObject {
         // @Published notifies on every assignment, and this runs each second.
         if isFocusing != state.isFocusing { isFocusing = state.isFocusing }
         if isFocusEnded != state.isEnded { isFocusEnded = state.isEnded }
+        if state.isFocusing {
+            note.running()
+        }
         if state.ticking {
             clock.remaining = state.remaining
             startTimer()
@@ -169,9 +206,15 @@ final class LampStore: ObservableObject {
     }
 
     private func flushOutbox() async {
-        unsynced = await outbox.pending.count
+        await countUnsynced()
         guard let client = makeClient() else { return }
-        await outbox.flush { op in _ = try await client.send(op) }
-        unsynced = await outbox.pending.count
+        let delivered = await outbox.flush { op in _ = try await client.send(op) }
+        if delivered { await model.reload() }  // for the block count
+        await countUnsynced()  // after the reload: a delivered block stays pending until the day counts it
+    }
+
+    private func countUnsynced() async {
+        let count = await outbox.pending.count
+        if unsynced != count { unsynced = count }
     }
 }

@@ -49,6 +49,11 @@ public struct LampFocusTask: Decodable, Equatable {
     public let links: [String]
 }
 
+public struct LampFocusStats: Decodable, Equatable {
+    public let today: Int
+    public let streak: Int
+}
+
 public struct LampDay: Decodable, Equatable {
     public let date: String
     public let quote: LampQuote?
@@ -58,4 +63,5 @@ public struct LampDay: Decodable, Equatable {
     public let tasks: [LampTask]
     public let focusTask: LampFocusTask?
     public let createdId: Int?
+    public let focus: LampFocusStats?
 }

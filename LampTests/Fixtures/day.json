@@ -22,6 +22,6 @@
   ],
   "areas": [{"id": 1, "name": "Egyetem"}],
   "goals": [{"id": 3, "title": "Thesis"}],
-  "focus": {"anything": ["goes", {"here": 1}]},
+  "focus": {"today": 2, "streak": 4},
   "focusTask": {"id": 10, "title": "Write essay", "next": "intro", "links": ["https://example.com"]}
 }

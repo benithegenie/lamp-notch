@@ -13,6 +13,8 @@ public enum LampOp: Encodable, Equatable {
     case toggleTask(id: Int)
     case bankFocusBlock(start: Date, end: Date)
     case setFocusTask(id: Int?)
+    case deleteTask(id: Int)
+    case addTaskItem(taskId: Int, text: String, blockStart: Date)
 
     /// Matches JS Date.toISOString(): UTC, milliseconds, Z.
     static func iso(_ d: Date) -> String {
@@ -22,7 +24,7 @@ public enum LampOp: Encodable, Equatable {
         return f.string(from: d)
     }
 
-    enum Keys: String, CodingKey { case op, id, title, startedAt, endedAt, minutes }
+    enum Keys: String, CodingKey { case op, id, title, startedAt, endedAt, minutes, taskId, text, clientKey }
 
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: Keys.self)
@@ -44,6 +46,14 @@ public enum LampOp: Encodable, Equatable {
         case .setFocusTask(let id):
             try c.encode("setFocusTask", forKey: .op)
             try c.encode(id, forKey: .id)  // nil must go as null: it clears the task
+        case .deleteTask(let id):
+            try c.encode("deleteTask", forKey: .op)
+            try c.encode(id, forKey: .id)
+        case .addTaskItem(let taskId, let text, let blockStart):
+            try c.encode("addTaskItem", forKey: .op)
+            try c.encode(taskId, forKey: .taskId)
+            try c.encode(text, forKey: .text)
+            try c.encode(LampOp.iso(blockStart), forKey: .clientKey)
         }
     }
 }
