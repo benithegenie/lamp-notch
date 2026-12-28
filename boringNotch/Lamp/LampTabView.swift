@@ -165,6 +165,8 @@ struct LampTabView: View {
         }
         // Scrolling must not count as the close gesture; the calendar's flag already does that.
         .onHover { vm.isHoveringCalendar = $0 }
+        // An error removes this column, and a removed view may get no hover-out.
+        .onDisappear { vm.isHoveringCalendar = false }
     }
 
     private func header(_ title: String, _ detail: String? = nil) -> some View {
@@ -185,7 +187,7 @@ struct LampTabView: View {
             Text(p.name).font(.callout).lineLimit(1)
             Spacer(minLength: 0)
             if p.streak >= 2 {
-                Text("\(p.streak)").font(.caption).foregroundStyle(.secondary)
+                Text("\(p.streak)d").font(.caption).foregroundStyle(.secondary)
             }
         }
     }

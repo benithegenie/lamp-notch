@@ -145,8 +145,8 @@ final class LampCoreTests: XCTestCase {
             try await Task.sleep(nanoseconds: 50_000_000)
             if case .bankFocusBlock(let s, _) = op { c.starts.append(s) }
         }
-        async let a: Void = box.flush(using: send)
-        async let b: Void = box.flush(using: send)
+        async let a = box.flush(using: send)
+        async let b = box.flush(using: send)
         _ = await (a, b)
         XCTAssertEqual(c.starts.count, 3)
         XCTAssertEqual(Set(c.starts).count, 3)
@@ -515,18 +515,17 @@ final class LampCoreTests: XCTestCase {
 
     final class Phases {
         var now: Date
-        var refreshes = 0
         var banked: [Bool] = []
         var added = 0
         init(_ now: Date) { self.now = now }
     }
 
-    @MainActor func testPhasesRefreshOnceThenBankOnce() async {
+    @MainActor func testPhasesEndedThenBankOnce() async {
         let cell = running()
         let log = Phases(t0)
         let bank = bank(cell, add: { _, _ in log.added += 1 })
         let phases = LampFocusPhases(bank: bank, now: { log.now }, length: { 1500 }, publish: { _ in },
-                                     refresh: { log.refreshes += 1 }, banked: { log.banked.append($0) })
+                                     banked: { log.banked.append($0) })
         XCTAssertNil(phases.tick())
         XCTAssertEqual(phases.state, .init(isFocusing: true, remaining: 1500, ticking: true))
 
@@ -534,7 +533,6 @@ final class LampCoreTests: XCTestCase {
         await phases.tick()?.value
         XCTAssertNil(phases.tick())
         XCTAssertEqual(phases.state, .init(isEnded: true, ticking: true))
-        XCTAssertEqual(log.refreshes, 1)
         XCTAssertEqual(log.added, 0)
 
         log.now = t0.addingTimeInterval(1520)
@@ -550,14 +548,13 @@ final class LampCoreTests: XCTestCase {
         let log = Phases(t0.addingTimeInterval(1505))
         let bank = bank(cell, add: { _, _ in })
         let phases = LampFocusPhases(bank: bank, now: { log.now }, length: { 1500 }, publish: { _ in },
-                                     refresh: { log.refreshes += 1 }, banked: { _ in })
+                                     banked: { _ in })
         await phases.tick()?.value
         XCTAssertTrue(bank.extend(length: 1500, now: log.now))
         phases.tick()
         XCTAssertEqual(phases.state, .init(isFocusing: true, remaining: 295, ticking: true))
         log.now = t0.addingTimeInterval(1800)
         await phases.tick()?.value
-        XCTAssertEqual(log.refreshes, 2)  // the extended block ends once more
     }
 
     // MARK: focus task choice
@@ -918,7 +915,7 @@ final class LampCoreTests: XCTestCase {
                            add: @escaping () throws -> Void = {}) -> (LampFocusBank, LampFocusPhases) {
         let bank = bank(cell, add: { _, _ in try add() })
         return (bank, LampFocusPhases(bank: bank, now: { log.now }, length: { 1500 }, publish: { _ in },
-                                      refresh: {}, banked: { _ in }, ended: ended))
+                                      banked: { _ in }, ended: ended))
     }
 
     @MainActor func testPhasesReportEndedOnceAndAgainAfterAnExtension() async {
@@ -965,5 +962,170 @@ final class LampCoreTests: XCTestCase {
         }
         XCTAssertEqual(try day(#","focus":{"today":2,"streak":4,"more":1}"#).focus, LampFocusStats(today: 2, streak: 4))
         XCTAssertNil(try day("").focus)
+    }
+
+    // MARK: restart note
+
+    @MainActor final class Server {
+        var taskId: Int? = 1
+        var focusing = false
+        var answer: Bool? = true
+        var sent: [LampOp] = []
+        var onRefresh: () -> Void = {}
+        var onSend: () async -> Void = {}
+        lazy var note = LampRestartNote(
+            refresh: { self.onRefresh() }, focusTaskId: { self.taskId }, isFocusing: { self.focusing },
+            send: { self.sent.append($0); await self.onSend(); return self.answer })
+    }
+
+    @MainActor func block(_ server: Server, at offset: TimeInterval = 0) async {
+        let start = t0.addingTimeInterval(offset)
+        await server.note.blockEnded(start: start, end: start.addingTimeInterval(60))
+    }
+
+    @MainActor func testRestartNoteKeepsOfferAndTextOnFailureAndClearsBothOnSuccess() async {
+        let server = Server()
+        await block(server)
+        server.note.draft = " call Anna "
+        server.answer = false
+        await server.note.sendDraft()
+        XCTAssertEqual(server.note.offer, .init(taskId: 1, blockStart: t0))
+        XCTAssertEqual(server.note.draft, " call Anna ")
+        server.answer = true
+        await server.note.sendDraft()
+        XCTAssertNil(server.note.offer)
+        XCTAssertEqual(server.note.draft, "")
+        XCTAssertEqual(server.sent.last, .addTaskItem(taskId: 1, text: "call Anna", blockStart: t0))
+    }
+
+    @MainActor func testRestartNoteNewOfferClearsTheOldDraft() async {
+        let server = Server()
+        await block(server)
+        server.note.draft = "old"
+        server.note.running()
+        XCTAssertEqual(server.note.draft, "old")
+        await block(server, at: 3600)
+        XCTAssertEqual(server.note.draft, "")
+    }
+
+    @MainActor func testRestartNoteLateAnswerLeavesANewerOfferAlone() async {
+        let server = Server()
+        await block(server)
+        server.note.draft = "old"
+        server.onSend = {
+            await self.block(server, at: 3600)
+            server.note.draft = "new"
+        }
+        await server.note.sendDraft()
+        XCTAssertEqual(server.note.offer, .init(taskId: 1, blockStart: t0.addingTimeInterval(3600)))
+        XCTAssertEqual(server.note.draft, "new")
+    }
+
+    @MainActor func testRestartNoteNoOfferWhenFocusRestartsDuringTheRefresh() async {
+        let server = Server()
+        server.onRefresh = { server.focusing = true }
+        await block(server)
+        XCTAssertNil(server.note.offer)
+    }
+
+    @MainActor func testRestartNoteTextFitsTheServerLimit() async {
+        XCTAssertEqual(lampNoteText(String(repeating: "\u{1F600}", count: 200)), String(repeating: "\u{1F600}", count: 100))
+        XCTAssertEqual(lampNoteText("a" + String(repeating: "\u{1F600}", count: 200)).utf16.count, 199)
+        XCTAssertEqual(lampNoteText(" " + String(repeating: "a", count: 201)), String(repeating: "a", count: 200))
+        let server = Server()
+        await block(server)
+        server.note.draft = String(repeating: "\u{1F600}", count: 200)
+        await server.note.sendDraft()
+        XCTAssertEqual(server.sent, [.addTaskItem(taskId: 1, text: String(repeating: "\u{1F600}", count: 100), blockStart: t0)])
+    }
+
+    @MainActor func testRestartNoteDeletedTaskDropsTheOffer() async {
+        let server = Server()
+        await block(server)
+        server.note.taskDeleted(2)
+        XCTAssertNotNil(server.note.offer)
+        server.note.taskDeleted(1)
+        XCTAssertNil(server.note.offer)
+        server.note.running()  // the same block, extended
+        await block(server)  // it ends again with a stale id
+        XCTAssertNil(server.note.offer)
+    }
+
+    @MainActor func testRestartNoteTaskDeletedDuringTheRefreshGetsNoOffer() async {
+        let server = Server()
+        server.onRefresh = { server.note.taskDeleted(1) }
+        await block(server)
+        XCTAssertNil(server.note.offer)
+        server.onRefresh = {}
+        server.note.running()
+        await block(server)
+        XCTAssertNil(server.note.offer)
+    }
+
+    // MARK: refresh and reload
+
+    @MainActor func testModelSecondRefreshCallerGetsTheNewDay() async {
+        let (running, signal) = AsyncStream<Void>.makeStream()
+        var release: CheckedContinuation<Void, Never>?
+        var requests = 0
+        let model = LampDayModel { _ in
+            requests += 1
+            await withCheckedContinuation { release = $0; signal.yield() }
+            return self.day("new")
+        }
+        let first = Task { await model.refresh() }
+        var it = running.makeAsyncIterator()
+        await it.next()
+        let second = Task { () -> String? in await model.refresh(); return model.day?.date }
+        for _ in 0..<20 { await Task.yield() }
+        release?.resume()
+        let seen = await second.value
+        await first.value
+        XCTAssertEqual(seen, "new")
+        XCTAssertEqual(requests, 1)
+    }
+
+    @MainActor func testModelReloadRequestsAgainWhileARefreshIsOpen() async {
+        let (running, signal) = AsyncStream<Void>.makeStream()
+        var release: CheckedContinuation<Void, Never>?
+        var requests = 0
+        let model = LampDayModel { _ in
+            requests += 1
+            if requests > 1 { return self.day("new count") }
+            await withCheckedContinuation { release = $0; signal.yield() }
+            return self.day("old count")
+        }
+        let refresh = Task { await model.refresh() }
+        var it = running.makeAsyncIterator()
+        await it.next()
+        let reload = Task { await model.reload() }
+        while model.pending < 2 { await Task.yield() }
+        release?.resume()
+        await refresh.value
+        await reload.value
+        XCTAssertEqual(requests, 2)
+        XCTAssertEqual(model.day?.date, "new count")
+    }
+
+    @MainActor func testModelReloadFromOnRefreshedDoesNotDeadlock() async {
+        var requests = 0
+        var reloaded = false
+        let model = LampDayModel { _ in requests += 1; return self.day("d") }
+        model.onRefreshed = {
+            if !reloaded { reloaded = true; await model.reload() }
+        }
+        await model.refresh()
+        XCTAssertEqual(requests, 2)
+    }
+
+    func testOutboxFlushSaysWhetherItDelivered() async throws {
+        let box = LampFocusOutbox(fileURL: tmpFile())
+        let empty = await box.flush { _ in }
+        XCTAssertFalse(empty)
+        try await box.add(start: t0, end: t0.addingTimeInterval(60))
+        let failed = await box.flush { _ in throw LampError.unauthorized }
+        XCTAssertFalse(failed)
+        let delivered = await box.flush { _ in }
+        XCTAssertTrue(delivered)
     }
 }

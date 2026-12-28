@@ -32,12 +32,14 @@ final class LampStore: ObservableObject {
     @Published private(set) var focusError: String?
     /// The "Next time start with…" offer.
     @Published private(set) var restart: LampRestartOffer.Offer?
-    /// Kept here because the notch closes when the pointer leaves.
-    @Published var restartDraft = ""
-    private var restartOffer = LampRestartOffer()
-    /// The block the draft was typed for.
-    private var draftBlock: Date?
-    private var refreshing: Task<Void, Never>?
+    @Published var restartDraft = "" {
+        didSet { if note.draft != restartDraft { note.draft = restartDraft } }
+    }
+    private lazy var note = LampRestartNote(
+        refresh: { [unowned self] in await refresh() },
+        focusTaskId: { [unowned self] in day?.focusTask?.id },
+        isFocusing: { [unowned self] in isFocusing },
+        send: { [unowned self] op in await model.send(op, key: "restart") })
 
     private let outbox = LampFocusOutbox()
     private lazy var bank = LampFocusBank(
@@ -51,12 +53,11 @@ final class LampStore: ObservableObject {
     private lazy var phases = LampFocusPhases(
         bank: bank, now: { Date() }, length: { [unowned self] in length },
         publish: { [unowned self] in show($0) },
-        refresh: {},  // done in `ended`, which needs the answer before it offers
         banked: { [unowned self] banked in
             focusError = bank.failed ? Self.bankFailedMessage : nil
-            if banked { await flushOutbox(); await refresh() }  // for the block count
+            if banked { await flushOutbox() }
         },
-        ended: { [unowned self] start, end in Task { await blockEnded(start: start, end: end) } })
+        ended: { [unowned self] start, end in Task { await note.blockEnded(start: start, end: end) } })
     private lazy var model = LampDayModel { [unowned self] op in
         guard let client = makeClient() else { throw LampFailure.notConfigured }
         if let op { return try await client.send(op) }
@@ -73,6 +74,10 @@ final class LampStore: ObservableObject {
             if pending != s.pending { pending = s.pending }
         }
         model.onRefreshed = { [unowned self] in await flushOutbox() }
+        note.onChange = { [unowned self] in
+            if restartDraft != note.draft { restartDraft = note.draft }
+            if restart != note.offer { restart = note.offer }
+        }
         tickFocus()
         Task { await flushOutbox() }
     }
@@ -86,13 +91,8 @@ final class LampStore: ObservableObject {
 
     // MARK: Day
 
-    /// Callers during a refresh wait for it: the model answers a duplicate at once, with the old day.
     func refresh() async {
-        if let refreshing { return await refreshing.value }
-        let task = Task { await model.refresh() }
-        refreshing = task
-        await task.value
-        refreshing = nil
+        await model.refresh()
     }
 
     func toggleTask(_ id: Int) async {
@@ -114,7 +114,7 @@ final class LampStore: ObservableObject {
     }
 
     func deleteTask(_ id: Int) async {
-        await model.send(.deleteTask(id: id), key: "d\(id)")
+        if await model.send(.deleteTask(id: id), key: "d\(id)") == true { note.taskDeleted(id) }
     }
 
     func openLamp() {
@@ -125,33 +125,8 @@ final class LampStore: ObservableObject {
 
     // MARK: Restart note
 
-    private func blockEnded(start: Date, end: Date) async {
-        await refresh()
-        guard !isFocusing else { return }  // extended, or the next block started, during the refresh
-        restartOffer.ended(start: start, end: end, taskId: day?.focusTask?.id)
-        publishRestart()
-    }
-
-    private func publishRestart() {
-        let offer = restartOffer.offer
-        if let offer, offer.blockStart != draftBlock {
-            draftBlock = offer.blockStart
-            restartDraft = ""
-        }
-        if restart != offer { restart = offer }
-    }
-
-    /// A failed send keeps the offer and the text.
     func sendRestart() async {
-        let text = restartDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let offer = restart, !text.isEmpty else { return }
-        let op = LampOp.addTaskItem(taskId: offer.taskId, text: String(text.prefix(200)), blockStart: offer.blockStart)
-        guard await model.send(op, key: "restart") == true else { return }
-        // A newer block's offer may have arrived while this was in flight.
-        guard restartOffer.offer == nil || restartOffer.offer == offer else { return }
-        restartOffer.sent()
-        if draftBlock == offer.blockStart { restartDraft = "" }
-        publishRestart()
+        await note.sendDraft()
     }
 
     func startVisible() {
@@ -192,8 +167,8 @@ final class LampStore: ObservableObject {
             let banked = await bank.stop(length: length, now: now)
             focusError = bank.failed ? Self.bankFailedMessage : nil
             tickFocus()  // before the flush, so Done closes the peek without waiting for the network
-            if let running { Task { await blockEnded(start: running.start, end: min(now, running.end)) } }
-            if banked { await flushOutbox(); await refresh() }  // for the block count
+            if let running { Task { await note.blockEnded(start: running.start, end: min(now, running.end)) } }
+            if banked { await flushOutbox() }
         }
     }
 
@@ -211,8 +186,7 @@ final class LampStore: ObservableObject {
         if isFocusing != state.isFocusing { isFocusing = state.isFocusing }
         if isFocusEnded != state.isEnded { isFocusEnded = state.isEnded }
         if state.isFocusing {
-            restartOffer.running()
-            publishRestart()
+            note.running()
         }
         if state.ticking {
             clock.remaining = state.remaining
@@ -238,8 +212,9 @@ final class LampStore: ObservableObject {
     private func flushOutbox() async {
         await countUnsynced()
         guard let client = makeClient() else { return }
-        await outbox.flush { op in _ = try await client.send(op) }
+        let delivered = await outbox.flush { op in _ = try await client.send(op) }
         await countUnsynced()
+        if delivered { await model.reload() }  // for the block count
     }
 
     private func countUnsynced() async {

@@ -89,8 +89,8 @@ public final class LampFocusBank {
     }
 }
 
-/// Follows the bank's phase on every tick: what the UI shows, one refresh on entering the
-/// ended phase, and banking once the block is due.
+/// Follows the bank's phase on every tick: what the UI shows, reporting an ended block,
+/// and banking once the block is due.
 @MainActor
 public final class LampFocusPhases {
     public struct State: Equatable {
@@ -106,21 +106,19 @@ public final class LampFocusPhases {
     private let now: () -> Date
     private let length: () -> TimeInterval
     private let publish: (State) -> Void
-    private let refresh: () async -> Void
     private let banked: (Bool) async -> Void
     private let ended: (Date, Date) -> Void
     /// The block last reported as ended; an extension moves its end, so it is reported again.
     private var reported: (start: Date, end: Date)?
 
     public init(bank: LampFocusBank, now: @escaping () -> Date, length: @escaping () -> TimeInterval,
-                publish: @escaping (State) -> Void, refresh: @escaping () async -> Void,
+                publish: @escaping (State) -> Void,
                 banked: @escaping (Bool) async -> Void,
                 ended: @escaping (Date, Date) -> Void = { _, _ in }) {
         self.bank = bank
         self.now = now
         self.length = length
         self.publish = publish
-        self.refresh = refresh
         self.banked = banked
         self.ended = ended
     }
@@ -146,7 +144,6 @@ public final class LampFocusPhases {
         case .ended:
             report(length: length)
             next = State(isEnded: true, ticking: true)
-            if !state.isEnded { effect = Task { await self.refresh() } }
         case .due:
             report(length: length)
             // The bank adds to the outbox before forgetting the start, so a failed disk write

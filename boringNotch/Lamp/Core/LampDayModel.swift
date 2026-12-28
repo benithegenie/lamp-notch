@@ -28,6 +28,7 @@ public final class LampDayModel {
 
     private let network: @MainActor (LampOp?) async throws -> LampDay
     private let serial = LampSerial()
+    private var refreshing: Task<Void, Never>?
     /// The newest focus choice not yet answered.
     private var queuedFocus: (tapped: Int, target: Int?, number: Int)?
     private var focusChoices = 0
@@ -40,9 +41,19 @@ public final class LampDayModel {
         self.network = network
     }
 
+    /// Callers during a refresh wait for it, so none returns with the old day.
     public func refresh() async {
-        // Requests run one at a time, so this answer is the newest; a refresh already queued covers this one.
-        if await apply(nil, key: "refresh") == true { await onRefreshed?() }
+        if let refreshing { return await refreshing.value }
+        let task = Task { await self.reload() }
+        refreshing = task
+        await task.value
+        refreshing = nil
+    }
+
+    /// Always queues a new GET and never joins a running refresh, whose answer may predate a write
+    /// made elsewhere; so it is also safe to call from `onRefreshed`.
+    public func reload() async {
+        if await apply(nil, key: nil) == true { await onRefreshed?() }
     }
 
     /// nil when the same item is already queued (a double-click), else whether the write succeeded.

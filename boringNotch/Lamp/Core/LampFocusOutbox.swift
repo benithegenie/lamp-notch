@@ -36,22 +36,26 @@ public actor LampFocusOutbox {
         do { try save() } catch { blocks.removeLast(); throw error }  // a failed add must not linger in memory
     }
 
-    private var inFlight: Task<Void, Never>?
+    private var inFlight: Task<Bool, Never>?
 
     /// Tries every queued block and drops one only after the server accepts it. A failed block
     /// stays queued and the rest are still tried: resends are harmless (the server dedupes on
     /// start time), and The Lamp answers 400 for transient database failures too, so no status
     /// can mean "bad for good". Any other failure (offline, refused token, 404, 5xx) stops the pass. A second caller while
     /// one is running waits for it instead of sending the same block again.
-    public func flush(using send: @escaping @Sendable (LampOp) async throws -> Void) async {
-        if let t = inFlight { await t.value; return }
+    /// True when the pass delivered any block.
+    @discardableResult
+    public func flush(using send: @escaping @Sendable (LampOp) async throws -> Void) async -> Bool {
+        if let t = inFlight { return await t.value }
         let t = Task { await self.drain(send) }
         inFlight = t
-        await t.value
+        let delivered = await t.value
         inFlight = nil
+        return delivered
     }
 
-    private func drain(_ send: @Sendable (LampOp) async throws -> Void) async {
+    private func drain(_ send: @Sendable (LampOp) async throws -> Void) async -> Bool {
+        var delivered = false
         for b in blocks {
             do {
                 try await send(.bankFocusBlock(start: b.start, end: b.end))
@@ -59,10 +63,12 @@ public actor LampFocusOutbox {
                 continue  // may be this block's own (transient) failure: keep it, try the rest
             } catch LampError.decoding {
                 // the server answered 2xx: the block is banked, so fall through to the removal
-            } catch { return }  // offline, refused token, 404/5xx: the next block would fail too
+            } catch { return delivered }  // offline, refused token, 404/5xx: the next block would fail too
             blocks.removeAll { $0 == b }  // by value: add() may have appended during the await
             try? save()
+            delivered = true
         }
+        return delivered
     }
 
     private func save() throws {

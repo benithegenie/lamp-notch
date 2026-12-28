@@ -61,6 +61,17 @@ public func lampLink(_ text: String?) -> URL? {
     return url
 }
 
+/// Trimmed and cut on a whole character to the server's limit, which counts UTF-16 units.
+public func lampNoteText(_ text: String) -> String {
+    var cut = "", units = 0
+    for character in text.trimmingCharacters(in: .whitespacesAndNewlines) {
+        units += character.utf16.count
+        if units > 200 { break }
+        cut.append(character)
+    }
+    return cut
+}
+
 public func lampFaceLine(isFocusing: Bool, blocksToday: Int?) -> String? {
     if isFocusing { return "Don't half-ass it." }
     return blocksToday == 0 ? "If my life was a movie, what would the audience be screaming right now?" : nil
@@ -82,6 +93,10 @@ public struct LampRestartOffer: Equatable {
     public init() {}
 
     public mutating func running() { offer = nil }
+
+    public mutating func taskDeleted(_ id: Int) {
+        if offer?.taskId == id { offer = nil }
+    }
 
     public mutating func ended(start: Date, end: Date, taskId: Int?) {
         guard start != sentStart, start != offer?.blockStart else { return }
