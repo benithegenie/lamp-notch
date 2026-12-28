@@ -32,9 +32,21 @@ final class LampStore: ObservableObject {
 
     private let outbox = LampFocusOutbox()
     private lazy var bank = LampFocusBank(
-        read: { Defaults[.lampFocusStartedAt].map { ($0, Defaults[.lampFocusEndsAt]) } },
-        write: { Defaults[.lampFocusStartedAt] = $0?.start; Defaults[.lampFocusEndsAt] = $0?.end },
+        read: { Defaults[.lampFocusStartedAt].map { ($0, Defaults[.lampFocusEndsAt], Defaults[.lampFocusPlannedEnd]) } },
+        write: {
+            Defaults[.lampFocusStartedAt] = $0?.start
+            Defaults[.lampFocusEndsAt] = $0?.end
+            Defaults[.lampFocusPlannedEnd] = $0?.planned
+        },
         add: { [outbox] s, e in try await outbox.add(start: s, end: e) })
+    private lazy var phases = LampFocusPhases(
+        bank: bank, now: { Date() }, length: { [unowned self] in length },
+        publish: { [unowned self] in show($0) },
+        refresh: { [unowned self] in await refresh() },
+        banked: { [unowned self] banked in
+            focusError = bank.failed ? Self.bankFailedMessage : nil
+            if banked { await flushOutbox() }
+        })
     private lazy var model = LampDayModel { [unowned self] op in
         guard let client = makeClient() else { throw LampFailure.notConfigured }
         if let op { return try await client.send(op) }
@@ -75,7 +87,7 @@ final class LampStore: ObservableObject {
 
     /// Picking the current focus task again clears it.
     func setFocusTask(_ id: Int) async {
-        await model.send(.setFocusTask(id: id == day?.focusTask?.id ? nil : id), key: "focus")
+        await model.chooseFocus(id)
     }
 
     /// True only when this add succeeded, so the caller clears its field only then.
@@ -128,35 +140,17 @@ final class LampStore: ObservableObject {
     }
 
     private func tickFocus() {
-        switch bank.phase(length: length) {
-        case .idle:
-            isFocusing = false
-            isFocusEnded = false
-            stopTimer()
-        case .running(let end):
-            clock.remaining = end.timeIntervalSinceNow
-            isFocusing = true
-            isFocusEnded = false
+        phases.tick()
+    }
+
+    private func show(_ state: LampFocusPhases.State) {
+        isFocusing = state.isFocusing
+        isFocusEnded = state.isEnded
+        if state.ticking {
+            clock.remaining = state.remaining
             startTimer()
-        case .ended:
-            clock.remaining = nil
-            isFocusing = false
-            if !isFocusEnded {
-                isFocusEnded = true
-                Task { await refresh() }
-            }
-            startTimer()
-        case .due:
-            isFocusing = false
-            isFocusEnded = false
+        } else {
             stopTimer()
-            // The bank adds to the outbox before forgetting the start, so a failed disk write
-            // leaves the block to be banked again at the next launch instead of losing it.
-            Task {
-                let banked = await bank.bankEnded(length: length)
-                focusError = bank.failed ? Self.bankFailedMessage : nil
-                if banked { await flushOutbox() }
-            }
         }
     }
 

@@ -5,19 +5,20 @@ import Foundation
 /// move it; `length` is used only for a new block, or for a start saved before ends were.
 @MainActor
 public final class LampFocusBank {
-    public typealias Saved = (start: Date, end: Date)
+    /// `planned` is the originally chosen end, set only once the block has been extended.
+    public typealias Saved = (start: Date, end: Date, planned: Date?)
     /// How long after its end a block can still be extended.
     public static let window: TimeInterval = 20
     public static let extra: TimeInterval = 300
     public enum Phase: Equatable { case idle, running(end: Date), ended(end: Date), due }
-    private let read: () -> (start: Date, end: Date?)?
+    private let read: () -> (start: Date, end: Date?, planned: Date?)?
     private let write: (Saved?) -> Void
     private let add: (Date, Date) async throws -> Void
     private var inFlight: Task<Bool, Never>?
     /// True while the last attempt to bank an ended block failed, so the app can say so.
     public private(set) var failed = false
 
-    public init(read: @escaping () -> (start: Date, end: Date?)?, write: @escaping (Saved?) -> Void,
+    public init(read: @escaping () -> (start: Date, end: Date?, planned: Date?)?, write: @escaping (Saved?) -> Void,
                 add: @escaping (Date, Date) async throws -> Void) {
         self.read = read
         self.write = write
@@ -26,7 +27,7 @@ public final class LampFocusBank {
 
     public func saved(length: TimeInterval) -> Saved? {
         guard let s = read() else { return nil }
-        return (s.start, s.end ?? s.start.addingTimeInterval(length))
+        return (s.start, s.end ?? s.start.addingTimeInterval(length), s.planned)
     }
 
     public func phase(length: TimeInterval, now: Date = Date()) -> Phase {
@@ -38,9 +39,9 @@ public final class LampFocusBank {
     /// Moves the saved end; refused while banking, or the extension would be lost.
     @discardableResult
     public func extend(length: TimeInterval, now: Date = Date()) -> Bool {
-        guard inFlight == nil, let (start, end) = saved(length: length),
+        guard inFlight == nil, let (start, end, planned) = saved(length: length),
               now < end.addingTimeInterval(Self.window) else { return false }
-        write((start, end.addingTimeInterval(Self.extra)))
+        write((start, end.addingTimeInterval(Self.extra), planned ?? end))
         return true
     }
 
@@ -48,7 +49,11 @@ public final class LampFocusBank {
     /// banked one (compare-and-clear); concurrent callers share one add.
     public func bankEnded(length: TimeInterval, now: Date = Date()) async -> Bool {
         if let t = inFlight { return await t.value }
-        guard let (start, end) = saved(length: length), now >= end else { failed = false; return true }
+        guard let (start, end, _) = saved(length: length), now >= end else { failed = false; return true }
+        return await bank(start: start, end: end)
+    }
+
+    private func bank(start: Date, end: Date) async -> Bool {
         let t = Task { @MainActor () -> Bool in
             do { try await add(start, end) } catch { return false }
             if read()?.start == start { write(nil) }
@@ -67,16 +72,75 @@ public final class LampFocusBank {
     public func begin(length: TimeInterval, now: Date = Date()) async -> BeginResult {
         guard await bankEnded(length: length, now: now) else { return .bankFailed }
         if let s = saved(length: length), now < s.end { return .running }
-        write((now, now.addingTimeInterval(length)))
+        write((now, now.addingTimeInterval(length), nil))
         return .started
     }
 
     /// Stops the block: one that has already ended is banked, not thrown away (false if that
-    /// failed, and the start is kept for a retry); one still running is dropped.
+    /// failed, and the start is kept for a retry); one still running is dropped, unless it was
+    /// extended and its original end has passed: then the time up to now is banked.
     public func stop(length: TimeInterval, now: Date = Date()) async -> Bool {
         guard await bankEnded(length: length, now: now) else { return false }
-        if let s = saved(length: length), now < s.end { write(nil) }
+        if let s = saved(length: length), now < s.end {
+            if let planned = s.planned, now >= planned { return await bank(start: s.start, end: now) }
+            write(nil)
+        }
         return true
+    }
+}
+
+/// Follows the bank's phase on every tick: what the UI shows, one refresh on entering the
+/// ended phase, and banking once the block is due.
+@MainActor
+public final class LampFocusPhases {
+    public struct State: Equatable {
+        public var isFocusing = false
+        public var isEnded = false
+        public var remaining: TimeInterval?
+        /// Whether the one-second timer should be running.
+        public var ticking = false
+    }
+
+    public private(set) var state = State()
+    private let bank: LampFocusBank
+    private let now: () -> Date
+    private let length: () -> TimeInterval
+    private let publish: (State) -> Void
+    private let refresh: () async -> Void
+    private let banked: (Bool) async -> Void
+
+    public init(bank: LampFocusBank, now: @escaping () -> Date, length: @escaping () -> TimeInterval,
+                publish: @escaping (State) -> Void, refresh: @escaping () async -> Void,
+                banked: @escaping (Bool) async -> Void) {
+        self.bank = bank
+        self.now = now
+        self.length = length
+        self.publish = publish
+        self.refresh = refresh
+        self.banked = banked
+    }
+
+    /// Returns the effect it started, if any, so tests can wait for it.
+    @discardableResult
+    public func tick() -> Task<Void, Never>? {
+        let now = now(), length = length()
+        var next = State()
+        var effect: Task<Void, Never>?
+        switch bank.phase(length: length, now: now) {
+        case .idle: break
+        case .running(let end):
+            next = State(isFocusing: true, remaining: end.timeIntervalSince(now), ticking: true)
+        case .ended:
+            next = State(isEnded: true, ticking: true)
+            if !state.isEnded { effect = Task { await self.refresh() } }
+        case .due:
+            // The bank adds to the outbox before forgetting the start, so a failed disk write
+            // leaves the block to be banked again at the next launch instead of losing it.
+            effect = Task { await self.banked(await self.bank.bankEnded(length: length, now: now)) }
+        }
+        state = next
+        publish(next)
+        return effect
     }
 }
 
@@ -105,6 +169,11 @@ public final class LampSerial {
         tail = Task { _ = await job.value }
         return await job.value
     }
+}
+
+/// Picking the current focus task again clears it (nil).
+public func lampFocusChoice(tapped: Int, current: Int?) -> Int? {
+    tapped == current ? nil : tapped
 }
 
 /// The tabs to show: Shelf only when it is shown, or while it is the current view.

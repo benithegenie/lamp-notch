@@ -28,6 +28,9 @@ public final class LampDayModel {
 
     private let network: @MainActor (LampOp?) async throws -> LampDay
     private let serial = LampSerial()
+    /// The newest focus choice not yet answered.
+    private var queuedFocus: (tapped: Int, target: Int?, number: Int)?
+    private var focusChoices = 0
 
     private func changed() {
         onChange?(Snapshot(day: day, error: error, busy: busy, pending: pending))
@@ -46,6 +49,19 @@ public final class LampDayModel {
     @discardableResult
     public func send(_ op: LampOp, key: String? = nil) async -> Bool? {
         await apply(op, key: key)
+    }
+
+    /// Selects the task, or clears it if it already is the choice. Only a repeat of the newest
+    /// unanswered choice is a double-click (nil); any other one is sent after those before it.
+    @discardableResult
+    public func chooseFocus(_ id: Int) async -> Bool? {
+        if queuedFocus?.tapped == id { return nil }
+        let target = lampFocusChoice(tapped: id, current: queuedFocus.map { $0.target } ?? day?.focusTask?.id)
+        focusChoices += 1
+        let number = focusChoices
+        queuedFocus = (id, target, number)
+        defer { if queuedFocus?.number == number { queuedFocus = nil } }
+        return await send(.setFocusTask(id: target))
     }
 
     /// True only when this add succeeded, so the caller clears its field only then. The same
