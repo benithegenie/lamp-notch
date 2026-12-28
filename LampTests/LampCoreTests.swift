@@ -237,8 +237,9 @@ final class LampCoreTests: XCTestCase {
     final class Cell: @unchecked Sendable {
         var start: Date?
         var end: Date?
-        var saved: (start: Date, end: Date?)? { start.map { ($0, end) } }
-        func set(_ s: (start: Date, end: Date)?) { start = s?.start; end = s?.end }
+        var planned: Date?
+        var saved: (start: Date, end: Date?, planned: Date?)? { start.map { ($0, end, planned) } }
+        func set(_ s: LampFocusBank.Saved?) { start = s?.start; end = s?.end; planned = s?.planned }
     }
 
     @MainActor func bank(_ cell: Cell, add: @escaping (Date, Date) async throws -> Void) -> LampFocusBank {
@@ -366,6 +367,248 @@ final class LampCoreTests: XCTestCase {
         let ok = await bank.bankEnded(length: 1500, now: t0.addingTimeInterval(1500))
         XCTAssertTrue(ok)
         XCTAssertEqual(added, [[t0, t0.addingTimeInterval(1500)]])
+    }
+
+
+    // MARK: focus end window
+
+    let t0 = Date(timeIntervalSince1970: 1_000_000)
+
+    func running() -> Cell {
+        let cell = Cell()
+        cell.start = t0; cell.end = t0.addingTimeInterval(1500)
+        return cell
+    }
+
+    @MainActor func testPhaseBoundaries() {
+        let cell = Cell()
+        let bank = bank(cell, add: { _, _ in })
+        XCTAssertEqual(bank.phase(length: 1500, now: t0), .idle)
+        cell.start = t0; cell.end = t0.addingTimeInterval(1500)
+        let end = t0.addingTimeInterval(1500)
+        XCTAssertEqual(bank.phase(length: 1500, now: t0.addingTimeInterval(1499)), .running(end: end))
+        XCTAssertEqual(bank.phase(length: 1500, now: t0.addingTimeInterval(1500)), .ended(end: end))
+        XCTAssertEqual(bank.phase(length: 1500, now: t0.addingTimeInterval(1519)), .ended(end: end))
+        XCTAssertEqual(bank.phase(length: 1500, now: t0.addingTimeInterval(1520)), .due)
+    }
+
+    @MainActor func testExtendWhileRunningMovesOnlyTheEnd() {
+        let cell = running()
+        let bank = bank(cell, add: { _, _ in })
+        XCTAssertTrue(bank.extend(length: 1500, now: t0.addingTimeInterval(10)))
+        XCTAssertEqual(cell.start, t0)
+        XCTAssertEqual(cell.end, t0.addingTimeInterval(1800))
+        XCTAssertTrue(bank.extend(length: 1500, now: t0.addingTimeInterval(10)))
+        XCTAssertEqual(cell.start, t0)
+        XCTAssertEqual(cell.end, t0.addingTimeInterval(2100))
+    }
+
+    @MainActor func testExtendInWindowCountsFromSavedEnd() {
+        let cell = running()
+        let bank = bank(cell, add: { _, _ in })
+        let now = t0.addingTimeInterval(1510)
+        XCTAssertTrue(bank.extend(length: 1500, now: now))
+        XCTAssertEqual(cell.end, t0.addingTimeInterval(1800))
+        XCTAssertEqual(bank.phase(length: 1500, now: now), .running(end: t0.addingTimeInterval(1800)))
+    }
+
+    @MainActor func testExtendAfterWindowRefused() {
+        let cell = running()
+        let bank = bank(cell, add: { _, _ in })
+        XCTAssertFalse(bank.extend(length: 1500, now: t0.addingTimeInterval(1520)))
+        XCTAssertEqual(cell.start, t0)
+        XCTAssertEqual(cell.end, t0.addingTimeInterval(1500))
+    }
+
+    @MainActor func testExtendWithoutBlockRefused() {
+        var writes = 0
+        let bank = LampFocusBank(read: { nil }, write: { _ in writes += 1 }, add: { _, _ in })
+        XCTAssertFalse(bank.extend(length: 1500, now: t0))
+        XCTAssertEqual(writes, 0)
+    }
+
+    @MainActor func testExtendDuringBankingRefused() async {
+        let cell = running()
+        var added: [[Date]] = []
+        var gate: CheckedContinuation<Void, Never>?
+        let bank = bank(cell, add: { s, e in
+            added.append([s, e])
+            await withCheckedContinuation { gate = $0 }
+        })
+        let now = t0.addingTimeInterval(1505)  // inside the window: only the in-flight add can refuse
+        let banking = Task { await bank.bankEnded(length: 1500, now: now) }
+        while gate == nil { await Task.yield() }
+        XCTAssertFalse(bank.extend(length: 1500, now: now))
+        XCTAssertEqual(cell.end, t0.addingTimeInterval(1500))
+        gate?.resume()
+        _ = await banking.value
+        XCTAssertEqual(added, [[t0, t0.addingTimeInterval(1500)]])
+    }
+
+    @MainActor func testExtendedBlockBankedOnceWithFullLength() async throws {
+        let cell = running()
+        var added: [[Date]] = []
+        let bank = bank(cell, add: { s, e in added.append([s, e]) })
+        XCTAssertTrue(bank.extend(length: 1500, now: t0.addingTimeInterval(10)))
+        _ = await bank.bankEnded(length: 1500, now: t0.addingTimeInterval(1820))
+        _ = await bank.bankEnded(length: 1500, now: t0.addingTimeInterval(1821))
+        XCTAssertEqual(added, [[t0, t0.addingTimeInterval(1800)]])
+        let block = try XCTUnwrap(added.first)
+        XCTAssertEqual(try encoded(.bankFocusBlock(start: block[0], end: block[1]))["minutes"] as? Int, 30)
+    }
+
+    @MainActor func testStopInWindowBanks() async {
+        let cell = running()
+        var added: [[Date]] = []
+        let bank = bank(cell, add: { s, e in added.append([s, e]) })
+        let ok = await bank.stop(length: 1500, now: t0.addingTimeInterval(1505))
+        XCTAssertTrue(ok)
+        XCTAssertEqual(added, [[t0, t0.addingTimeInterval(1500)]])
+    }
+
+    @MainActor func testStopAfterExtendingAnEndedBlockBanksTheFinishedTime() async {
+        let cell = running()
+        var added: [[Date]] = []
+        let bank = bank(cell, add: { s, e in added.append([s, e]) })
+        XCTAssertTrue(bank.extend(length: 1500, now: t0.addingTimeInterval(1505)))
+        let ok = await bank.stop(length: 1500, now: t0.addingTimeInterval(1600))
+        XCTAssertTrue(ok)
+        XCTAssertEqual(added, [[t0, t0.addingTimeInterval(1600)]])
+        XCTAssertNil(cell.start)
+    }
+
+    @MainActor func testStopBeforeTheFirstPlannedEndStillDropsAnExtendedBlock() async {
+        let cell = running()
+        var added = 0
+        let bank = bank(cell, add: { _, _ in added += 1 })
+        XCTAssertTrue(bank.extend(length: 1500, now: t0.addingTimeInterval(10)))
+        XCTAssertTrue(bank.extend(length: 1500, now: t0.addingTimeInterval(20)))
+        XCTAssertEqual(cell.planned, t0.addingTimeInterval(1500))  // the first end, not the second
+        let ok = await bank.stop(length: 1500, now: t0.addingTimeInterval(1499))
+        XCTAssertTrue(ok)
+        XCTAssertEqual(added, 0)
+        XCTAssertNil(cell.start)
+        XCTAssertNil(cell.planned)
+    }
+
+    @MainActor func testStopExtendedBlockFailedAddKeepsItAndRetries() async {
+        let cell = running()
+        var fail = true
+        var added: [[Date]] = []
+        let bank = bank(cell, add: { s, e in if fail { throw Boom() }; added.append([s, e]) })
+        XCTAssertTrue(bank.extend(length: 1500, now: t0.addingTimeInterval(1505)))
+        let ok = await bank.stop(length: 1500, now: t0.addingTimeInterval(1600))
+        XCTAssertFalse(ok)
+        XCTAssertTrue(bank.failed)
+        XCTAssertEqual(cell.start, t0)
+        XCTAssertEqual(cell.end, t0.addingTimeInterval(1800))
+        fail = false
+        let retried = await bank.stop(length: 1500, now: t0.addingTimeInterval(1601))
+        XCTAssertTrue(retried)
+        XCTAssertFalse(bank.failed)
+        XCTAssertEqual(added, [[t0, t0.addingTimeInterval(1601)]])
+    }
+
+    // MARK: focus phases
+
+    final class Phases {
+        var now: Date
+        var refreshes = 0
+        var banked: [Bool] = []
+        var added = 0
+        init(_ now: Date) { self.now = now }
+    }
+
+    @MainActor func testPhasesRefreshOnceThenBankOnce() async {
+        let cell = running()
+        let log = Phases(t0)
+        let bank = bank(cell, add: { _, _ in log.added += 1 })
+        let phases = LampFocusPhases(bank: bank, now: { log.now }, length: { 1500 }, publish: { _ in },
+                                     refresh: { log.refreshes += 1 }, banked: { log.banked.append($0) })
+        XCTAssertNil(phases.tick())
+        XCTAssertEqual(phases.state, .init(isFocusing: true, remaining: 1500, ticking: true))
+
+        log.now = t0.addingTimeInterval(1500)
+        await phases.tick()?.value
+        XCTAssertNil(phases.tick())
+        XCTAssertEqual(phases.state, .init(isEnded: true, ticking: true))
+        XCTAssertEqual(log.refreshes, 1)
+        XCTAssertEqual(log.added, 0)
+
+        log.now = t0.addingTimeInterval(1520)
+        await phases.tick()?.value
+        XCTAssertNil(phases.tick())
+        XCTAssertEqual(phases.state, .init())
+        XCTAssertEqual(log.added, 1)
+        XCTAssertEqual(log.banked, [true])
+    }
+
+    @MainActor func testPhasesExtendReturnsToRunning() async {
+        let cell = running()
+        let log = Phases(t0.addingTimeInterval(1505))
+        let bank = bank(cell, add: { _, _ in })
+        let phases = LampFocusPhases(bank: bank, now: { log.now }, length: { 1500 }, publish: { _ in },
+                                     refresh: { log.refreshes += 1 }, banked: { _ in })
+        await phases.tick()?.value
+        XCTAssertTrue(bank.extend(length: 1500, now: log.now))
+        phases.tick()
+        XCTAssertEqual(phases.state, .init(isFocusing: true, remaining: 295, ticking: true))
+        log.now = t0.addingTimeInterval(1800)
+        await phases.tick()?.value
+        XCTAssertEqual(log.refreshes, 2)  // the extended block ends once more
+    }
+
+    // MARK: focus task choice
+
+    func focusDay(_ id: Int?) -> LampDay {
+        let task = id.map { #"{"id":\#($0),"title":"t","next":null,"links":[]}"# } ?? "null"
+        let json = #"{"date":"d","quote":null,"practices":[],"practiceDone":0,"practiceTotal":0,"tasks":[],"focusTask":\#(task)}"#
+        return try! JSONDecoder().decode(LampDay.self, from: Data(json.utf8))
+    }
+
+    @MainActor func testChoosingTheCurrentFocusTaskSendsAClear() async {
+        var sent: [LampOp] = []
+        let model = LampDayModel { op in
+            if let op { sent.append(op) }
+            return self.focusDay(op == nil ? 1 : nil)
+        }
+        await model.refresh()
+        await model.chooseFocus(1)
+        XCTAssertEqual(sent, [.setFocusTask(id: nil)])
+    }
+
+    @MainActor func testDifferentFocusChoiceWhileOneIsInFlightIsSent() async {
+        let (running, signal) = AsyncStream<Void>.makeStream()
+        var release: CheckedContinuation<Void, Never>?
+        var sent: [LampOp] = []
+        let model = LampDayModel { op in
+            guard case .setFocusTask(let id)? = op else { return self.focusDay(nil) }
+            sent.append(op!)
+            if sent.count == 1 { await withCheckedContinuation { release = $0; signal.yield() } }
+            return self.focusDay(id)
+        }
+        let first = Task { await model.chooseFocus(1) }
+        var it = running.makeAsyncIterator()
+        await it.next()  // the first choice is in flight
+        let again = await model.chooseFocus(1)
+        XCTAssertNil(again)  // double-click
+        let second = Task { await model.chooseFocus(2) }
+        for _ in 0..<20 { await Task.yield() }
+        let third = Task { await model.chooseFocus(1) }  // back again: not a double-click
+        for _ in 0..<20 { await Task.yield() }
+        release?.resume()
+        _ = await first.value; _ = await second.value; _ = await third.value
+        XCTAssertEqual(sent, [.setFocusTask(id: 1), .setFocusTask(id: 2), .setFocusTask(id: 1)])
+        XCTAssertEqual(model.day?.focusTask?.id, 1)
+    }
+
+    func testSetFocusTaskEncoding() throws {
+        let o = try encoded(.setFocusTask(id: 7))
+        XCTAssertEqual(o["op"] as? String, "setFocusTask")
+        XCTAssertEqual(o["id"] as? Int, 7)
+        let cleared = try encoded(.setFocusTask(id: nil))
+        XCTAssertEqual(cleared["op"] as? String, "setFocusTask")
+        XCTAssertTrue(cleared["id"] is NSNull)
     }
 
 

@@ -12,6 +12,7 @@ public enum LampOp: Encodable, Equatable {
     case addTask(title: String)
     case toggleTask(id: Int)
     case bankFocusBlock(start: Date, end: Date)
+    case setFocusTask(id: Int?)
 
     /// Matches JS Date.toISOString(): UTC, milliseconds, Z.
     static func iso(_ d: Date) -> String {
@@ -40,6 +41,9 @@ public enum LampOp: Encodable, Equatable {
             try c.encode(LampOp.iso(start), forKey: .startedAt)
             try c.encode(LampOp.iso(end), forKey: .endedAt)
             try c.encode(Int((end.timeIntervalSince(start) / 60).rounded()), forKey: .minutes)
+        case .setFocusTask(let id):
+            try c.encode("setFocusTask", forKey: .op)
+            try c.encode(id, forKey: .id)  // nil must go as null: it clears the task
         }
     }
 }
