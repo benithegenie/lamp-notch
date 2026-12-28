@@ -1,6 +1,6 @@
 # The hedgehog's card in the notch
 
-Status: awaiting owner approval. Branch `feat/lamp-card`, from `origin/main` (PR 1 and PR 2 merged).
+Status: approved 2026-12-28. Branch `feat/lamp-card`, from `origin/main` (PR 1 and PR 2 merged).
 
 ## Why
 The owner wants the little screen that opens from the hedgehog (the Motivation Widget's task card) inside the notch.
