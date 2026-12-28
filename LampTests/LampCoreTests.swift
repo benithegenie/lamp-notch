@@ -799,4 +799,169 @@ final class LampCoreTests: XCTestCase {
         XCTAssertFalse(ok)
         guard case .notConfigured? = model.error else { return XCTFail() }
     }
+
+    // MARK: card rules
+
+    func task(_ id: Int, done: Bool = false, horizon: String? = nil, waitingOn: String? = nil,
+              items: [(String, Bool)] = []) -> LampTask {
+        let dict: [String: Any] = [
+            "id": id, "title": "t\(id)", "done": done, "starred": false,
+            "horizon": horizon ?? NSNull(), "waitingOn": waitingOn ?? NSNull(),
+            "items": items.enumerated().map { ["id": $0.offset, "text": $0.element.0, "done": $0.element.1] },
+        ]
+        return try! JSONDecoder().decode(LampTask.self, from: JSONSerialization.data(withJSONObject: dict))
+    }
+
+    func testListsWithoutFocusTask() {
+        let tasks = [task(1, horizon: "inbox"), task(2, done: true), task(3), task(4, done: true), task(5)]
+        let l = lampLists(tasks, focusTaskId: nil)
+        XCTAssertEqual(l.current?.id, 3)
+        XCTAssertEqual(l.pad.map(\.id), [2, 4, 5])
+        XCTAssertEqual(l.inbox.map(\.id), [1])
+        XCTAssertNil(lampLists([], focusTaskId: nil).current)
+        XCTAssertNil(lampLists([task(1, done: true), task(2, horizon: "inbox")], focusTaskId: nil).current)
+    }
+
+    func testListsWithFocusTask() {
+        let tasks = [task(1), task(2), task(3, horizon: "inbox"), task(4, horizon: "inbox")]
+        let l = lampLists(tasks, focusTaskId: 2)
+        XCTAssertNil(l.current)
+        XCTAssertEqual(l.pad.map(\.id), [1])  // the former top task moves to the pad
+        XCTAssertEqual(l.inbox.map(\.id), [3, 4])
+        XCTAssertEqual(lampLists(tasks, focusTaskId: 3).inbox.map(\.id), [4])
+    }
+
+    func testSubLine() {
+        let items = [("eggs", true), ("buy milk", false)]
+        XCTAssertNil(lampSubLine(task(1, done: true, horizon: "waiting", waitingOn: "Anna", items: items)))
+        XCTAssertEqual(lampSubLine(task(1, horizon: "waiting", waitingOn: "Anna", items: items)), "follow up with Anna")
+        XCTAssertEqual(lampSubLine(task(1, horizon: "waiting", items: items)), "next: buy milk")
+        XCTAssertEqual(lampSubLine(task(1, horizon: "week", waitingOn: "Anna", items: items)), "next: buy milk")
+        XCTAssertNil(lampSubLine(task(1, items: [("eggs", true)])))
+    }
+
+    func testDue() {
+        func check(_ iso: String, _ today: String, _ text: String, _ state: LampDueState,
+                   line: UInt = #line) {
+            let due = lampDue(iso, today: today)
+            XCTAssertEqual(due.text, text, line: line)
+            XCTAssertEqual(due.state, state, line: line)
+        }
+        check("2026-12-27", "2026-12-28", "late", .late)
+        check("2026-12-28", "2026-12-28", "today", .today)
+        check("2026-12-29", "2026-12-28", "tomorrow", .tomorrow)
+        check("2027-01-05", "2026-12-28", "Jan 5", .later)
+        check("2027-01-01", "2026-12-31", "tomorrow", .tomorrow)
+        check("soon", "2026-12-28", "soon", .later)
+        check("", "2026-12-28", "", .later)
+    }
+
+    func testISODateIsTheLocalDay() {
+        var c = DateComponents(year: 2026, month: 3, day: 5, hour: 0, minute: 30)
+        let cal = Calendar(identifier: .gregorian)
+        XCTAssertEqual(lampISODate(cal.date(from: c)!), "2026-03-05")
+        c.hour = 23
+        XCTAssertEqual(lampISODate(cal.date(from: c)!), "2026-03-05")
+    }
+
+    func testLink() {
+        XCTAssertEqual(lampLink("see https://a.hu/x).")?.absoluteString, "https://a.hu/x")
+        XCTAssertEqual(lampLink("http://a.hu")?.absoluteString, "http://a.hu")
+        for text in ["javascript:alert(1)", "file:///etc", "https://.", "", nil] {
+            XCTAssertNil(lampLink(text), text ?? "nil")
+        }
+    }
+
+    func testFaceLine() {
+        XCTAssertEqual(lampFaceLine(isFocusing: true, blocksToday: nil), "Don't half-ass it.")
+        XCTAssertEqual(lampFaceLine(isFocusing: false, blocksToday: 0),
+                       "If my life was a movie, what would the audience be screaming right now?")
+        XCTAssertNil(lampFaceLine(isFocusing: false, blocksToday: 1))
+        XCTAssertNil(lampFaceLine(isFocusing: false, blocksToday: nil))
+    }
+
+    func testRestartOffer() {
+        var r = LampRestartOffer()
+        r.ended(start: t0, end: t0.addingTimeInterval(59), taskId: 1)
+        XCTAssertNil(r.offer)
+        r.ended(start: t0, end: t0.addingTimeInterval(60), taskId: nil)
+        XCTAssertNil(r.offer)
+        r.ended(start: t0, end: t0.addingTimeInterval(60), taskId: 1)
+        XCTAssertEqual(r.offer, .init(taskId: 1, blockStart: t0))
+        r.ended(start: t0, end: t0.addingTimeInterval(360), taskId: 2)
+        XCTAssertEqual(r.offer?.taskId, 1)
+        r.running()
+        XCTAssertNil(r.offer)
+        r.ended(start: t0, end: t0.addingTimeInterval(360), taskId: 1)
+        r.sent()
+        XCTAssertNil(r.offer)
+        r.running()
+        r.ended(start: t0, end: t0.addingTimeInterval(660), taskId: 1)  // extended after the note was sent
+        XCTAssertNil(r.offer)
+        let later = t0.addingTimeInterval(3600)
+        r.ended(start: later, end: later.addingTimeInterval(60), taskId: 3)
+        XCTAssertEqual(r.offer, .init(taskId: 3, blockStart: later))
+    }
+
+    func testRestartSentAfterTheBlockRunsAgain() {
+        var r = LampRestartOffer()
+        r.ended(start: t0, end: t0.addingTimeInterval(60), taskId: 1)
+        r.running()  // extended while the send was in flight
+        r.sent()
+        r.ended(start: t0, end: t0.addingTimeInterval(360), taskId: 1)
+        XCTAssertNil(r.offer)
+    }
+
+    @MainActor func phases(_ cell: Cell, _ log: Phases, ended: @escaping (Date, Date) -> Void,
+                           add: @escaping () throws -> Void = {}) -> (LampFocusBank, LampFocusPhases) {
+        let bank = bank(cell, add: { _, _ in try add() })
+        return (bank, LampFocusPhases(bank: bank, now: { log.now }, length: { 1500 }, publish: { _ in },
+                                      refresh: {}, banked: { _ in }, ended: ended))
+    }
+
+    @MainActor func testPhasesReportEndedOnceAndAgainAfterAnExtension() async {
+        let log = Phases(t0.addingTimeInterval(1500))
+        var ends: [[Date]] = []
+        let (bank, phases) = phases(running(), log) { ends.append([$0, $1]) }
+        await phases.tick()?.value
+        phases.tick()
+        XCTAssertEqual(ends, [[t0, t0.addingTimeInterval(1500)]])
+        XCTAssertTrue(bank.extend(length: 1500, now: log.now))
+        phases.tick()
+        log.now = t0.addingTimeInterval(1800)
+        await phases.tick()?.value
+        log.now = t0.addingTimeInterval(1820)
+        await phases.tick()?.value
+        XCTAssertEqual(ends, [[t0, t0.addingTimeInterval(1500)], [t0, t0.addingTimeInterval(1800)]])
+    }
+
+    @MainActor func testPhasesReportEndedOnDueWhenTheWindowWasSkipped() async {
+        let log = Phases(t0)
+        var ends: [[Date]] = []
+        let (_, phases) = phases(running(), log, ended: { ends.append([$0, $1]) }, add: { throw Boom() })
+        phases.tick()
+        XCTAssertTrue(ends.isEmpty)
+        log.now = t0.addingTimeInterval(5000)
+        await phases.tick()?.value
+        await phases.tick()?.value  // the bank failed, so the block is still due
+        XCTAssertEqual(ends, [[t0, t0.addingTimeInterval(1500)]])
+    }
+
+    func testDeleteAndRestartNoteEncoding() throws {
+        let delete = try encoded(.deleteTask(id: 7))
+        XCTAssertEqual(delete as NSDictionary, ["op": "deleteTask", "id": 7] as NSDictionary)
+        let start = ISO8601DateFormatter().date(from: "2026-12-28T10:00:00Z")!
+        let item = try encoded(.addTaskItem(taskId: 7, text: "x", blockStart: start))
+        XCTAssertEqual(item as NSDictionary, ["op": "addTaskItem", "taskId": 7, "text": "x",
+                                              "clientKey": "2026-12-28T10:00:00.000Z"] as NSDictionary)
+    }
+
+    func testDecodeFocusStats() throws {
+        func day(_ extra: String) throws -> LampDay {
+            let json = #"{"date":"d","quote":null,"practices":[],"practiceDone":0,"practiceTotal":0,"tasks":[],"focusTask":null\#(extra)}"#
+            return try JSONDecoder().decode(LampDay.self, from: Data(json.utf8))
+        }
+        XCTAssertEqual(try day(#","focus":{"today":2,"streak":4,"more":1}"#).focus, LampFocusStats(today: 2, streak: 4))
+        XCTAssertNil(try day("").focus)
+    }
 }

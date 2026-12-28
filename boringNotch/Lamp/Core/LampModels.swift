@@ -49,6 +49,11 @@ public struct LampFocusTask: Decodable, Equatable {
     public let links: [String]
 }
 
+public struct LampFocusStats: Decodable, Equatable {
+    public let today: Int
+    public let streak: Int
+}
+
 public struct LampDay: Decodable, Equatable {
     public let date: String
     public let quote: LampQuote?
@@ -58,4 +63,25 @@ public struct LampDay: Decodable, Equatable {
     public let tasks: [LampTask]
     public let focusTask: LampFocusTask?
     public let createdId: Int?
+    public let focus: LampFocusStats?
+
+    enum CodingKeys: String, CodingKey {
+        case date, quote, practices, practiceDone, practiceTotal, tasks, focusTask, createdId, focus
+    }
+}
+
+extension LampDay {
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        date = try c.decode(String.self, forKey: .date)
+        quote = try c.decodeIfPresent(LampQuote.self, forKey: .quote)
+        practices = try c.decode([LampPractice].self, forKey: .practices)
+        practiceDone = try c.decode(Int.self, forKey: .practiceDone)
+        practiceTotal = try c.decode(Int.self, forKey: .practiceTotal)
+        tasks = try c.decode([LampTask].self, forKey: .tasks)
+        focusTask = try c.decodeIfPresent(LampFocusTask.self, forKey: .focusTask)
+        createdId = try c.decodeIfPresent(Int.self, forKey: .createdId)
+        // Only the streak line depends on it, so a missing or odd shape must not lose the day.
+        focus = try? c.decode(LampFocusStats.self, forKey: .focus)
+    }
 }
