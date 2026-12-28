@@ -16,10 +16,10 @@ struct BoringHeader: View {
     var body: some View {
         HStack(spacing: 0) {
             HStack {
-                if (!tvm.isEmpty || coordinator.alwaysShowTabs) && Defaults[.boringShelf] {
-                    TabSelectionView()
-                } else if vm.notchState == .open {
-                    EmptyView()
+                let showsShelf = (!tvm.isEmpty || coordinator.alwaysShowTabs) && Defaults[.boringShelf]
+                // The Lamp tab is one more reason to show the bar while open; Shelf keeps its own rule.
+                if showsShelf || vm.notchState == .open {
+                    TabSelectionView(showsShelf: showsShelf)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
