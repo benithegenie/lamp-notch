@@ -60,6 +60,10 @@ struct ContentView: View {
         )
     }
 
+    private var showsFocusPeek: Bool {
+        lamp.isFocusEnded && vm.notchState == .closed && !vm.hideOnClosed
+    }
+
     private var computedChinWidth: CGFloat {
         var chinWidth: CGFloat = vm.closedNotchSize.width
 
@@ -77,7 +81,7 @@ struct ContentView: View {
             && !vm.hideOnClosed
         {
             chinWidth += (2 * max(0, vm.effectiveClosedNotchHeight - 12) + 20)
-        } else if lamp.isFocusing && vm.notchState == .closed && !vm.hideOnClosed && !coordinator.expandingView.show {
+        } else if (lamp.isFocusing || lamp.isFocusEnded) && vm.notchState == .closed && !vm.hideOnClosed && !coordinator.expandingView.show {
             chinWidth += (2 * max(0, vm.effectiveClosedNotchHeight - 12) + 20)
         }
 
@@ -249,7 +253,8 @@ struct ContentView: View {
     @ViewBuilder
     func NotchLayout() -> some View {
         VStack(alignment: .leading) {
-            VStack(alignment: .leading) {
+            // Centred under the peek: it is wider than the closed row, which must stay on the notch.
+            VStack(alignment: showsFocusPeek ? .center : .leading) {
                 if coordinator.helloAnimationRunning {
                     Spacer()
                     HelloAnimation(onFinish: {
@@ -291,7 +296,7 @@ struct ContentView: View {
                       } else if coordinator.sneakPeek.show && Defaults[.inlineHUD] && (coordinator.sneakPeek.type != .music) && (coordinator.sneakPeek.type != .battery) && vm.notchState == .closed {
                           InlineHUD(type: $coordinator.sneakPeek.type, value: $coordinator.sneakPeek.value, icon: $coordinator.sneakPeek.icon, hoverAnimation: $isHovering, gestureProgress: $gestureProgress)
                               .transition(.opacity)
-                      } else if lamp.isFocusing && vm.notchState == .closed && !vm.hideOnClosed && !coordinator.expandingView.show {
+                      } else if (lamp.isFocusing || lamp.isFocusEnded) && vm.notchState == .closed && !vm.hideOnClosed && !coordinator.expandingView.show {
                           LampFocusCountdown()
                               .frame(alignment: .center)
                       } else if (!coordinator.expandingView.show || coordinator.expandingView.type == .music) && vm.notchState == .closed && (musicManager.isPlaying || !musicManager.isPlayerIdle) && coordinator.musicLiveActivityEnabled && !vm.hideOnClosed {
@@ -342,6 +347,10 @@ struct ContentView: View {
                               }
                           }
                       }
+                  }
+
+                  if showsFocusPeek {
+                      LampFocusPeek()
                   }
               }
               .conditionalModifier((coordinator.sneakPeek.show && (coordinator.sneakPeek.type == .music) && vm.notchState == .closed && !vm.hideOnClosed && Defaults[.sneakPeekStyles] == .standard) || (coordinator.sneakPeek.show && (coordinator.sneakPeek.type != .music) && (vm.notchState == .closed))) { view in
@@ -534,6 +543,7 @@ struct ContentView: View {
             
             guard vm.notchState == .closed,
                   !coordinator.sneakPeek.show,
+                  !showsFocusPeek,
                   Defaults[.openNotchOnHover] else { return }
             
             hoverTask = Task {
@@ -543,7 +553,8 @@ struct ContentView: View {
                 await MainActor.run {
                     guard self.vm.notchState == .closed,
                           self.isHovering,
-                          !self.coordinator.sneakPeek.show else { return }
+                          !self.coordinator.sneakPeek.show,
+                          !self.showsFocusPeek else { return }
                     
                     self.doOpen()
                 }

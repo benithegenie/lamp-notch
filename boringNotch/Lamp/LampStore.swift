@@ -22,6 +22,8 @@ final class LampStore: ObservableObject {
     /// Requests waiting or running; the tab shows "waiting…" while one is queued behind another.
     @Published private(set) var pending = 0
     @Published private(set) var isFocusing = false
+    /// The block is over but can still be extended; it is not banked yet.
+    @Published private(set) var isFocusEnded = false
     let clock = LampClock()
     /// Finished focus blocks not yet accepted by The Lamp, shown so a stuck one is never silent.
     @Published private(set) var unsynced = 0
@@ -71,6 +73,11 @@ final class LampStore: ObservableObject {
         await model.send(.togglePractice(id: id), key: "p\(id)")
     }
 
+    /// Picking the current focus task again clears it.
+    func setFocusTask(_ id: Int) async {
+        await model.send(.setFocusTask(id: id == day?.focusTask?.id ? nil : id), key: "focus")
+    }
+
     /// True only when this add succeeded, so the caller clears its field only then.
     func addTask(_ title: String) async -> Bool {
         return await model.addTask(title)
@@ -110,24 +117,39 @@ final class LampStore: ObservableObject {
         Task {
             let banked = await bank.stop(length: length)
             focusError = bank.failed ? Self.bankFailedMessage : nil
+            tickFocus()  // before the flush, so Done closes the peek without waiting for the network
             if banked { await flushOutbox() }
-            tickFocus()
         }
     }
 
+    func extendFocus() {
+        bank.extend(length: length)
+        tickFocus()
+    }
+
     private func tickFocus() {
-        guard let end = bank.saved(length: length)?.end else {
+        switch bank.phase(length: length) {
+        case .idle:
+            isFocusing = false
+            isFocusEnded = false
+            stopTimer()
+        case .running(let end):
+            clock.remaining = end.timeIntervalSinceNow
+            isFocusing = true
+            isFocusEnded = false
+            startTimer()
+        case .ended:
             clock.remaining = nil
             isFocusing = false
-            focusTimer?.invalidate()
-            focusTimer = nil
-            return
-        }
-        if Date() >= end {
-            clock.remaining = nil
+            if !isFocusEnded {
+                isFocusEnded = true
+                Task { await refresh() }
+            }
+            startTimer()
+        case .due:
             isFocusing = false
-            focusTimer?.invalidate()
-            focusTimer = nil
+            isFocusEnded = false
+            stopTimer()
             // The bank adds to the outbox before forgetting the start, so a failed disk write
             // leaves the block to be banked again at the next launch instead of losing it.
             Task {
@@ -135,15 +157,20 @@ final class LampStore: ObservableObject {
                 focusError = bank.failed ? Self.bankFailedMessage : nil
                 if banked { await flushOutbox() }
             }
-            return
         }
-        clock.remaining = end.timeIntervalSinceNow
-        isFocusing = true
-        if focusTimer == nil {
-            focusTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
-                Task { @MainActor in LampStore.shared.tickFocus() }
-            }
+    }
+
+    private func startTimer() {
+        guard focusTimer == nil else { return }
+        focusTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
+            Task { @MainActor in LampStore.shared.tickFocus() }
         }
+    }
+
+    private func stopTimer() {
+        clock.remaining = nil
+        focusTimer?.invalidate()
+        focusTimer = nil
     }
 
     private func flushOutbox() async {

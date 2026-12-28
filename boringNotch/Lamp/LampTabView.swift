@@ -50,6 +50,7 @@ struct LampTabView: View {
                                 Button { Task { await store.toggleTask(t.id) } } label: {
                                     Image(systemName: t.done ? "checkmark.circle.fill" : "circle")
                                 }.buttonStyle(.plain)
+                                focusButton(t.id)
                                 Text(t.title).font(.callout).lineLimit(1)
                                 if t.starred { Text("★").font(.caption).foregroundStyle(.yellow) }
                                 if let sub = t.goal ?? t.area {
@@ -73,6 +74,17 @@ struct LampTabView: View {
                 }
             }
             .frame(maxWidth: .infinity)
+    }
+
+    private func focusButton(_ id: Int) -> some View {
+        let isTarget = store.day?.focusTask?.id == id
+        let label = isTarget ? "Stop focusing on this task" : "Focus on this task"
+        return Button { Task { await store.setFocusTask(id) } } label: {
+            Image(systemName: "target").foregroundStyle(isTarget ? Color.accentColor : Color.secondary)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+        .help(label)
     }
 
     private var practices: some View {
@@ -99,6 +111,12 @@ struct LampTabView: View {
 
     private var focus: some View {
         VStack(alignment: .leading, spacing: 2) {
+            if let task = store.day?.focusTask {
+                Text(task.title).font(.callout).lineLimit(1)
+                if let next = task.next {
+                    Text("Next: \(next)").font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
             focusControl
             if let message = store.focusError {
                 Text(message).font(.caption2).foregroundStyle(.red)
@@ -115,7 +133,13 @@ struct LampTabView: View {
             if store.isFocusing {
                 LampRemainingText(clock: store.clock)
                 Spacer()
+                Button("+5 min") { store.extendFocus() }
                 Button("Stop") { store.stopFocus() }
+            } else if store.isFocusEnded {
+                Text("Block done").font(.callout)
+                Spacer()
+                Button("+5 min") { store.extendFocus() }
+                Button("Done") { store.stopFocus() }
             } else {
                 Picker("", selection: $minutes) {
                     ForEach(LampStore.lengths, id: \.self) { Text("\($0) min").tag($0) }
