@@ -369,6 +369,112 @@ final class LampCoreTests: XCTestCase {
     }
 
 
+    // MARK: focus end window
+
+    let t0 = Date(timeIntervalSince1970: 1_000_000)
+
+    func running() -> Cell {
+        let cell = Cell()
+        cell.start = t0; cell.end = t0.addingTimeInterval(1500)
+        return cell
+    }
+
+    @MainActor func testPhaseBoundaries() {
+        let cell = Cell()
+        let bank = bank(cell, add: { _, _ in })
+        XCTAssertEqual(bank.phase(length: 1500, now: t0), .idle)
+        cell.start = t0; cell.end = t0.addingTimeInterval(1500)
+        let end = t0.addingTimeInterval(1500)
+        XCTAssertEqual(bank.phase(length: 1500, now: t0.addingTimeInterval(1499)), .running(end: end))
+        XCTAssertEqual(bank.phase(length: 1500, now: t0.addingTimeInterval(1500)), .ended(end: end))
+        XCTAssertEqual(bank.phase(length: 1500, now: t0.addingTimeInterval(1519)), .ended(end: end))
+        XCTAssertEqual(bank.phase(length: 1500, now: t0.addingTimeInterval(1520)), .due)
+    }
+
+    @MainActor func testExtendWhileRunningMovesOnlyTheEnd() {
+        let cell = running()
+        let bank = bank(cell, add: { _, _ in })
+        XCTAssertTrue(bank.extend(length: 1500, now: t0.addingTimeInterval(10)))
+        XCTAssertEqual(cell.start, t0)
+        XCTAssertEqual(cell.end, t0.addingTimeInterval(1800))
+        XCTAssertTrue(bank.extend(length: 1500, now: t0.addingTimeInterval(10)))
+        XCTAssertEqual(cell.start, t0)
+        XCTAssertEqual(cell.end, t0.addingTimeInterval(2100))
+    }
+
+    @MainActor func testExtendInWindowCountsFromSavedEnd() {
+        let cell = running()
+        let bank = bank(cell, add: { _, _ in })
+        let now = t0.addingTimeInterval(1510)
+        XCTAssertTrue(bank.extend(length: 1500, now: now))
+        XCTAssertEqual(cell.end, t0.addingTimeInterval(1800))
+        XCTAssertEqual(bank.phase(length: 1500, now: now), .running(end: t0.addingTimeInterval(1800)))
+    }
+
+    @MainActor func testExtendAfterWindowRefused() {
+        let cell = running()
+        let bank = bank(cell, add: { _, _ in })
+        XCTAssertFalse(bank.extend(length: 1500, now: t0.addingTimeInterval(1520)))
+        XCTAssertEqual(cell.start, t0)
+        XCTAssertEqual(cell.end, t0.addingTimeInterval(1500))
+    }
+
+    @MainActor func testExtendWithoutBlockRefused() {
+        var writes = 0
+        let bank = LampFocusBank(read: { nil }, write: { _ in writes += 1 }, add: { _, _ in })
+        XCTAssertFalse(bank.extend(length: 1500, now: t0))
+        XCTAssertEqual(writes, 0)
+    }
+
+    @MainActor func testExtendDuringBankingRefused() async {
+        let cell = running()
+        var added: [[Date]] = []
+        var gate: CheckedContinuation<Void, Never>?
+        let bank = bank(cell, add: { s, e in
+            added.append([s, e])
+            await withCheckedContinuation { gate = $0 }
+        })
+        let now = t0.addingTimeInterval(1505)  // inside the window: only the in-flight add can refuse
+        let banking = Task { await bank.bankEnded(length: 1500, now: now) }
+        while gate == nil { await Task.yield() }
+        XCTAssertFalse(bank.extend(length: 1500, now: now))
+        XCTAssertEqual(cell.end, t0.addingTimeInterval(1500))
+        gate?.resume()
+        _ = await banking.value
+        XCTAssertEqual(added, [[t0, t0.addingTimeInterval(1500)]])
+    }
+
+    @MainActor func testExtendedBlockBankedOnceWithFullLength() async throws {
+        let cell = running()
+        var added: [[Date]] = []
+        let bank = bank(cell, add: { s, e in added.append([s, e]) })
+        XCTAssertTrue(bank.extend(length: 1500, now: t0.addingTimeInterval(10)))
+        _ = await bank.bankEnded(length: 1500, now: t0.addingTimeInterval(1820))
+        _ = await bank.bankEnded(length: 1500, now: t0.addingTimeInterval(1821))
+        XCTAssertEqual(added, [[t0, t0.addingTimeInterval(1800)]])
+        let block = try XCTUnwrap(added.first)
+        XCTAssertEqual(try encoded(.bankFocusBlock(start: block[0], end: block[1]))["minutes"] as? Int, 30)
+    }
+
+    @MainActor func testStopInWindowBanks() async {
+        let cell = running()
+        var added: [[Date]] = []
+        let bank = bank(cell, add: { s, e in added.append([s, e]) })
+        let ok = await bank.stop(length: 1500, now: t0.addingTimeInterval(1505))
+        XCTAssertTrue(ok)
+        XCTAssertEqual(added, [[t0, t0.addingTimeInterval(1500)]])
+    }
+
+    func testSetFocusTaskEncoding() throws {
+        let o = try encoded(.setFocusTask(id: 7))
+        XCTAssertEqual(o["op"] as? String, "setFocusTask")
+        XCTAssertEqual(o["id"] as? Int, 7)
+        let cleared = try encoded(.setFocusTask(id: nil))
+        XCTAssertEqual(cleared["op"] as? String, "setFocusTask")
+        XCTAssertTrue(cleared["id"] is NSNull)
+    }
+
+
     @MainActor func testSerialRunsOneAtATimeInOrder() async {
         let serial = LampSerial()
         var log: [String] = []

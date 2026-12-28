@@ -6,6 +6,10 @@ import Foundation
 @MainActor
 public final class LampFocusBank {
     public typealias Saved = (start: Date, end: Date)
+    /// How long after its end a block can still be extended.
+    public static let window: TimeInterval = 20
+    public static let extra: TimeInterval = 300
+    public enum Phase: Equatable { case idle, running(end: Date), ended(end: Date), due }
     private let read: () -> (start: Date, end: Date?)?
     private let write: (Saved?) -> Void
     private let add: (Date, Date) async throws -> Void
@@ -23,6 +27,21 @@ public final class LampFocusBank {
     public func saved(length: TimeInterval) -> Saved? {
         guard let s = read() else { return nil }
         return (s.start, s.end ?? s.start.addingTimeInterval(length))
+    }
+
+    public func phase(length: TimeInterval, now: Date = Date()) -> Phase {
+        guard let end = saved(length: length)?.end else { return .idle }
+        if now < end { return .running(end: end) }
+        return now < end.addingTimeInterval(Self.window) ? .ended(end: end) : .due
+    }
+
+    /// Moves the saved end; refused while banking, or the extension would be lost.
+    @discardableResult
+    public func extend(length: TimeInterval, now: Date = Date()) -> Bool {
+        guard inFlight == nil, let (start, end) = saved(length: length),
+              now < end.addingTimeInterval(Self.window) else { return false }
+        write((start, end.addingTimeInterval(Self.extra)))
+        return true
     }
 
     /// True when no ended block is left unbanked. The start is cleared only if it is still the
