@@ -40,6 +40,8 @@ final class LampCoreTests: XCTestCase {
         XCTAssertEqual(day.tasks[0].items.count, 2)
         XCTAssertEqual(day.tasks[1].repeatRule, "weekly")
         XCTAssertEqual(day.focusTask?.next, "intro")
+        XCTAssertEqual(day.focus?.today, 2)
+        XCTAssertEqual(day.focus?.streak, 4)
     }
 
     func testDecodeQuote() throws {
