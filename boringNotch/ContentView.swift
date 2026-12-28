@@ -219,9 +219,15 @@ struct ContentView: View {
             anchor: .top
         )
         .animation(.smooth, value: gestureProgress)
-        .background(dragDetector)
+        // Capped: the window is as tall as the Lamp tab, the drag region is not.
+        .background(alignment: .top) { dragDetector.frame(height: openNotchSize.height) }
         .preferredColorScheme(.dark)
         .environmentObject(vm)
+        .onChange(of: coordinator.currentView) { _, view in
+            // close() changes the view too, after closing: the closed notch keeps its size.
+            guard vm.notchState == .open else { return }
+            withAnimation(animationSpring) { vm.notchSize = openNotchSize(for: view) }
+        }
         .onChange(of: vm.anyDropZoneTargeting) { _, isTargeted in
             anyDropDebounceTask?.cancel()
 
